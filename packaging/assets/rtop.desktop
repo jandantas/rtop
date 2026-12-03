@@ -9,3 +9,4 @@ Type=Application
 Categories=System;Monitor;
 Keywords=system;process;task;manager;performance;cpu;memory;disk;network;gpu;
 StartupNotify=true
+StartupWMClass=io.github.rtop.Rtop

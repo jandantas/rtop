@@ -36,7 +36,7 @@ elif command -v dpkg-deb &>/dev/null; then
         "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps" \
         "$DEB_STAGE/usr/share/doc/rtop"
     install -m 755 target/release/rtop "$DEB_STAGE/usr/bin/rtop"
-    install -m 644 packaging/assets/rtop.desktop "$DEB_STAGE/usr/share/applications/rtop.desktop"
+    install -m 644 packaging/assets/rtop.desktop "$DEB_STAGE/usr/share/applications/io.github.rtop.Rtop.desktop"
     install -m 644 packaging/assets/rtop.svg "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps/rtop.svg"
     install -m 644 COPYING "$DEB_STAGE/usr/share/doc/rtop/copyright"
     INSTALLED_SIZE="$(du -sk "$DEB_STAGE/usr" | awk '{print $1}')"
@@ -98,7 +98,7 @@ mkdir -p "$APPDIR/usr/share/applications"
 mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 
 cp -v target/release/rtop "$APPDIR/usr/bin/"
-cp -v packaging/assets/rtop.desktop "$APPDIR/usr/share/applications/"
+cp -v packaging/assets/rtop.desktop "$APPDIR/usr/share/applications/io.github.rtop.Rtop.desktop"
 cp -v packaging/assets/rtop.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/"
 cp -v packaging/assets/rtop.desktop "$APPDIR/rtop.desktop"
 cp -v packaging/assets/rtop.svg "$APPDIR/rtop.svg"

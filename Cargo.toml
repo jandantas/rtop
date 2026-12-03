@@ -41,14 +41,14 @@ priority = "optional"
 depends = "$auto, libgtk-4-1, libadwaita-1-0"
 assets = [
     ["target/release/rtop", "usr/bin/rtop", "755"],
-    ["packaging/assets/rtop.desktop", "usr/share/applications/rtop.desktop", "644"],
+    ["packaging/assets/rtop.desktop", "usr/share/applications/io.github.rtop.Rtop.desktop", "644"],
     ["packaging/assets/rtop.svg", "usr/share/icons/hicolor/scalable/apps/rtop.svg", "644"],
 ]
 
 [package.metadata.generate-rpm]
 assets = [
     { source = "target/release/rtop", dest = "/usr/bin/rtop", mode = "755" },
-    { source = "packaging/assets/rtop.desktop", dest = "/usr/share/applications/rtop.desktop", mode = "644" },
+    { source = "packaging/assets/rtop.desktop", dest = "/usr/share/applications/io.github.rtop.Rtop.desktop", mode = "644" },
     { source = "packaging/assets/rtop.svg", dest = "/usr/share/icons/hicolor/scalable/apps/rtop.svg", mode = "644" }
 ]
 [package.metadata.generate-rpm.requires]

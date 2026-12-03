@@ -257,6 +257,8 @@ impl MainWindow {
             );
         }
 
+        gtk4::Window::set_default_icon_name("rtop");
+
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("rtop - Monitor de Sistema")

@@ -19,6 +19,6 @@ build() {
 package() {
     cd "$srcdir/$pkgname-$pkgver"
     install -Dm755 "target/release/rtop" "$pkgdir/usr/bin/rtop"
-    install -Dm644 "packaging/assets/rtop.desktop" "$pkgdir/usr/share/applications/rtop.desktop"
+    install -Dm644 "packaging/assets/rtop.desktop" "$pkgdir/usr/share/applications/io.github.rtop.Rtop.desktop"
     install -Dm644 "packaging/assets/rtop.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/rtop.svg"
 }
