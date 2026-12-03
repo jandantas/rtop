@@ -1,0 +1,15 @@
+/target
+/dist
+/_mission_center_ref
+*.deb
+*.rpm
+*.AppImage
+*.tar.gz
+*.log
+*.bak
+*.swp
+*~
+.DS_Store
+.env
+.idea/
+.vscode/

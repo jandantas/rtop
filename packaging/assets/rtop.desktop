@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=rtop
+GenericName=System Monitor
+Comment=Monitor de Sistema e Gerenciador de Tarefas
+Exec=rtop
+Icon=rtop
+Terminal=false
+Type=Application
+Categories=System;Monitor;
+Keywords=system;process;task;manager;performance;cpu;memory;disk;network;gpu;
+StartupNotify=true

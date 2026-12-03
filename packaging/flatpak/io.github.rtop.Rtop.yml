@@ -1,0 +1,34 @@
+app-id: io.github.rtop.Rtop
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: rtop
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --system-talk-name=org.freedesktop.systemd1
+  - --filesystem=/proc:ro
+  - --filesystem=/sys:ro
+  - --talk-name=org.freedesktop.Notifications
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/rtop/cargo
+
+modules:
+  - name: rtop
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml
+      - cargo --offline build --release --verbose
+      - install -Dm755 target/release/rtop /app/bin/rtop
+      - install -Dm644 packaging/assets/rtop.desktop /app/share/applications/io.github.rtop.Rtop.desktop
+      - install -Dm644 packaging/assets/rtop.svg /app/share/icons/hicolor/scalable/apps/io.github.rtop.Rtop.svg
+    sources:
+      - type: dir
+        path: ../../
