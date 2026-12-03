@@ -12,22 +12,30 @@ echo "=========================================================="
 DIST_DIR="$PROJECT_ROOT/dist"
 mkdir -p "$DIST_DIR"
 VERSION=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
+UNAME_ARCH="$(uname -m)"
+if [ "$UNAME_ARCH" = "aarch64" ] || [ "$UNAME_ARCH" = "arm64" ]; then
+    UNAME_ARCH="aarch64"
+    DEFAULT_DEB_ARCH="arm64"
+else
+    UNAME_ARCH="x86_64"
+    DEFAULT_DEB_ARCH="amd64"
+fi
+DEB_ARCH="$(dpkg --print-architecture 2>/dev/null || echo "$DEFAULT_DEB_ARCH")"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
 # 1. Compilação Release Otimizada
-echo "==> [1/5] Compilando binário release otimizado (LTO)..."
+echo "==> [1/6] Compilando binário release otimizado (LTO) para ${UNAME_ARCH}..."
 cargo build --release
 echo "✓ Binário gerado: target/release/rtop"
 
 # 2. Empacotamento Debian (.deb)
-echo "==> [2/5] Gerando pacote Debian (.deb)..."
+echo "==> [2/6] Gerando pacote Debian (.deb - ${DEB_ARCH})..."
 if command -v cargo-deb &>/dev/null; then
     cargo deb --no-build
     cp -v target/debian/*.deb "$DIST_DIR/"
     echo "✓ Pacote .deb gerado com sucesso em dist/"
 elif command -v dpkg-deb &>/dev/null; then
-    ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
     DEB_STAGE="$(mktemp -d)"
     chmod 755 "$DEB_STAGE"
     mkdir -p "$DEB_STAGE/DEBIAN" \
@@ -43,7 +51,7 @@ elif command -v dpkg-deb &>/dev/null; then
     cat << EOF > "$DEB_STAGE/DEBIAN/control"
 Package: rtop
 Version: ${VERSION}-1
-Architecture: ${ARCH}
+Architecture: ${DEB_ARCH}
 Section: utils
 Priority: optional
 Maintainer: rtop developers <support@rtop.local>
@@ -53,7 +61,7 @@ Description: Monitor de sistema e gerenciador de tarefas 100% em Rust inspirado 
  Monitor de sistema e gerenciador de tarefas nativo 100% em Rust puro com
  interface moderna GTK4 e Libadwaita.
 EOF
-    DEB_OUT="$DIST_DIR/rtop_${VERSION}-1_${ARCH}.deb"
+    DEB_OUT="$DIST_DIR/rtop_${VERSION}-1_${DEB_ARCH}.deb"
     dpkg-deb --build --root-owner-group "$DEB_STAGE" "$DEB_OUT"
     rm -rf "$DEB_STAGE"
     echo "✓ Pacote .deb gerado via dpkg-deb em $DEB_OUT"
@@ -62,46 +70,100 @@ else
 fi
 
 # 3. Empacotamento RedHat/Fedora/openSUSE (.rpm)
-echo "==> [3/5] Gerando pacote RPM (.rpm)..."
+echo "==> [3/6] Gerando pacote RPM (.rpm - ${UNAME_ARCH})..."
 if command -v cargo-generate-rpm &>/dev/null; then
     cargo generate-rpm
     cp -v target/generate-rpm/*.rpm "$DIST_DIR/"
     echo "✓ Pacote .rpm gerado com sucesso em dist/"
+elif command -v rpmbuild &>/dev/null; then
+    RPM_TOPDIR="$(mktemp -d)"
+    mkdir -p "$RPM_TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+    cat << EOF > "$RPM_TOPDIR/SPECS/rtop.spec"
+%global debug_package %{nil}
+%define _build_id_links none
+
+Name:           rtop
+Version:        ${VERSION}
+Release:        1%{?dist}
+Summary:        Monitor de sistema e gerenciador de tarefas 100% em Rust inspirado no Mission Center
+License:        GPL-3.0-or-later
+URL:            https://github.com/jandantas/rtop
+Requires:       gtk4, libadwaita
+
+%description
+Monitor de sistema e gerenciador de tarefas nativo 100% em Rust puro com
+interface moderna GTK4 e Libadwaita.
+
+%install
+mkdir -p %{buildroot}/usr/bin
+mkdir -p %{buildroot}/usr/share/applications
+mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
+mkdir -p %{buildroot}/usr/share/doc/rtop
+install -m 755 "${PROJECT_ROOT}/target/release/rtop" %{buildroot}/usr/bin/rtop
+install -m 644 "${PROJECT_ROOT}/packaging/assets/rtop.desktop" %{buildroot}/usr/share/applications/io.github.rtop.Rtop.desktop
+install -m 644 "${PROJECT_ROOT}/packaging/assets/rtop.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/rtop.svg
+install -m 644 "${PROJECT_ROOT}/COPYING" %{buildroot}/usr/share/doc/rtop/copyright
+
+%files
+/usr/bin/rtop
+/usr/share/applications/io.github.rtop.Rtop.desktop
+/usr/share/icons/hicolor/scalable/apps/rtop.svg
+%doc /usr/share/doc/rtop/copyright
+EOF
+    rpmbuild --define "_topdir $RPM_TOPDIR" --define "dist %{nil}" --target "$UNAME_ARCH" -bb "$RPM_TOPDIR/SPECS/rtop.spec"
+    RPM_OUT="$DIST_DIR/rtop-${VERSION}-1.${UNAME_ARCH}.rpm"
+    cp -v "$RPM_TOPDIR"/RPMS/"$UNAME_ARCH"/rtop-"${VERSION}"-1."$UNAME_ARCH".rpm "$RPM_OUT"
+    rm -rf "$RPM_TOPDIR"
+    echo "✓ Pacote .rpm gerado via rpmbuild em $RPM_OUT"
 else
-    echo "⚠ cargo-generate-rpm não encontrado, pulando geração direta de .rpm"
+    echo "⚠ cargo-generate-rpm e rpmbuild não encontrados, pulando geração direta de .rpm"
 fi
 
-# 4. Empacotamento Arch Linux (PKGBUILD)
-echo "==> [4/5] Preparando pacote Arch Linux / pacman..."
+# 4. Tarball binário portável (.tar.gz)
+echo "==> [4/6] Gerando tarball binário portável (.tar.gz - ${UNAME_ARCH})..."
+TAR_STAGE="$(mktemp -d)"
+TAR_NAME="rtop-${VERSION}-linux-${UNAME_ARCH}"
+mkdir -p "$TAR_STAGE/$TAR_NAME"
+install -m 755 target/release/rtop "$TAR_STAGE/$TAR_NAME/rtop"
+install -m 644 packaging/assets/rtop.desktop "$TAR_STAGE/$TAR_NAME/io.github.rtop.Rtop.desktop"
+install -m 644 packaging/assets/rtop.svg "$TAR_STAGE/$TAR_NAME/rtop.svg"
+install -m 644 README.md "$TAR_STAGE/$TAR_NAME/README.md"
+install -m 644 COPYING "$TAR_STAGE/$TAR_NAME/COPYING"
+tar -czf "$DIST_DIR/${TAR_NAME}.tar.gz" -C "$TAR_STAGE" "$TAR_NAME"
+rm -rf "$TAR_STAGE"
+echo "✓ Tarball portável gerado: dist/${TAR_NAME}.tar.gz"
+
+# 5. Empacotamento Arch Linux (PKGBUILD) e Flatpak
+echo "==> [5/6] Preparando pacote Arch Linux / pacman e Flatpak..."
 ARCH_DIST="$DIST_DIR/arch"
 mkdir -p "$ARCH_DIST"
 cp -v packaging/arch/PKGBUILD "$ARCH_DIST/"
 cp -v packaging/assets/rtop.desktop "$ARCH_DIST/"
 cp -v packaging/assets/rtop.svg "$ARCH_DIST/"
 
-# Criar tarball da release para makepkg
 tar --exclude="./target" --exclude="./dist" \
     --exclude="./.git" -czf "$ARCH_DIST/rtop-${VERSION}.tar.gz" -C "$PROJECT_ROOT" .
 echo "✓ Pacote Arch Linux (PKGBUILD + tarball) pronto em dist/arch/"
 
-# 5. Flatpak e AppImage
-echo "==> [5/5] Preparando Flatpak e AppImage..."
 FLATPAK_DIST="$DIST_DIR/flatpak"
 mkdir -p "$FLATPAK_DIST"
 cp -v packaging/flatpak/io.github.rtop.Rtop.yml "$FLATPAK_DIST/"
 echo "✓ Manifesto Flatpak pronto em dist/flatpak/"
 
-# Estrutura do AppDir para AppImage
+# 6. AppImage
+echo "==> [6/6] Preparando AppImage (${UNAME_ARCH})..."
 APPDIR="$DIST_DIR/rtop.AppDir"
+rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 mkdir -p "$APPDIR/usr/share/applications"
 mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 
-cp -v target/release/rtop "$APPDIR/usr/bin/"
-cp -v packaging/assets/rtop.desktop "$APPDIR/usr/share/applications/io.github.rtop.Rtop.desktop"
-cp -v packaging/assets/rtop.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/"
-cp -v packaging/assets/rtop.desktop "$APPDIR/rtop.desktop"
-cp -v packaging/assets/rtop.svg "$APPDIR/rtop.svg"
+install -m 755 target/release/rtop "$APPDIR/usr/bin/rtop"
+install -m 644 packaging/assets/rtop.desktop "$APPDIR/usr/share/applications/io.github.rtop.Rtop.desktop"
+install -m 644 packaging/assets/rtop.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/rtop.svg"
+install -m 644 packaging/assets/rtop.desktop "$APPDIR/io.github.rtop.Rtop.desktop"
+install -m 644 packaging/assets/rtop.svg "$APPDIR/rtop.svg"
+ln -sf rtop.svg "$APPDIR/.DirIcon"
 
 cat << 'EOF' > "$APPDIR/AppRun"
 #!/bin/sh
@@ -115,10 +177,11 @@ EOF
 chmod +x "$APPDIR/AppRun"
 
 if command -v appimagetool &>/dev/null; then
-    appimagetool "$APPDIR" "$DIST_DIR/rtop-${VERSION}-x86_64.AppImage"
-    echo "✓ AppImage gerado com sucesso em dist/rtop-${VERSION}-x86_64.AppImage"
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$UNAME_ARCH" appimagetool "$APPDIR" "$DIST_DIR/rtop-${VERSION}-${UNAME_ARCH}.AppImage"
+    chmod +x "$DIST_DIR/rtop-${VERSION}-${UNAME_ARCH}.AppImage"
+    echo "✓ AppImage gerado com sucesso em dist/rtop-${VERSION}-${UNAME_ARCH}.AppImage"
 else
-    echo "✓ AppDir preparado com sucesso em dist/rtop.AppDir (pronto para execução ou appimagetool)"
+    echo "✓ AppDir preparado com sucesso em dist/rtop.AppDir (appimagetool não encontrado)"
 fi
 
 echo ""

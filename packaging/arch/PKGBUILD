@@ -4,11 +4,11 @@ pkgver=0.2.0
 pkgrel=1
 pkgdesc="Monitor de sistema e gerenciador de tarefas 100% em Rust inspirado no Mission Center"
 arch=('x86_64' 'aarch64')
-url="https://github.com/rtop/rtop"
+url="https://github.com/jandantas/rtop"
 license=('GPL3')
 depends=('gtk4' 'libadwaita')
 makedepends=('cargo' 'rust')
-source=("$pkgname-$pkgver.tar.gz::https://github.com/rtop/rtop/archive/v$pkgver.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::https://github.com/jandantas/rtop/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
