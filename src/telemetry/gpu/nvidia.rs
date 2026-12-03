@@ -32,10 +32,15 @@ type FnNvmlDeviceGetTemperature = unsafe extern "C" fn(NvmlDevice, c_uint, *mut 
 type FnNvmlDeviceGetPowerUsage = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
 type FnNvmlDeviceGetClockInfo = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
 
+struct CachedNvidiaGpu {
+    index: u32,
+    id: String,
+    name: String,
+}
+
 pub struct NvidiaCollector {
-    device_count: u32,
+    gpus: Vec<CachedNvidiaGpu>,
     get_handle_by_index: FnNvmlDeviceGetHandleByIndex,
-    get_name: FnNvmlDeviceGetName,
     get_utilization_rates: FnNvmlDeviceGetUtilizationRates,
     get_memory_info: FnNvmlDeviceGetMemoryInfo,
     get_temperature: Option<FnNvmlDeviceGetTemperature>,
@@ -122,10 +127,32 @@ impl NvidiaCollector {
             let get_power_usage = lib.get::<FnNvmlDeviceGetPowerUsage>(b"nvmlDeviceGetPowerUsage").ok().map(|s| *s);
             let get_clock_info = lib.get::<FnNvmlDeviceGetClockInfo>(b"nvmlDeviceGetClockInfo").ok().map(|s| *s);
 
+            let mut gpus = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let mut handle: NvmlDevice = std::ptr::null_mut();
+                let name = if get_handle_by_index(i, &mut handle) == 0 && !handle.is_null() {
+                    let mut name_buf = [0 as c_char; 96];
+                    if get_name(handle, name_buf.as_mut_ptr(), 95) == 0 {
+                        name_buf[95] = 0;
+                        CStr::from_ptr(name_buf.as_ptr())
+                            .to_string_lossy()
+                            .to_string()
+                    } else {
+                        format!("NVIDIA GPU {}", i)
+                    }
+                } else {
+                    format!("NVIDIA GPU {}", i)
+                };
+                gpus.push(CachedNvidiaGpu {
+                    index: i,
+                    id: format!("nvidia-{}", i),
+                    name,
+                });
+            }
+
             Some(Self {
-                device_count: count,
+                gpus,
                 get_handle_by_index,
-                get_name,
                 get_utilization_rates,
                 get_memory_info,
                 get_temperature,
@@ -138,24 +165,14 @@ impl NvidiaCollector {
     }
 
     pub fn collect(&self) -> Vec<GpuDevice> {
-        let mut devices = Vec::with_capacity(self.device_count as usize);
+        let mut devices = Vec::with_capacity(self.gpus.len());
 
-        for i in 0..self.device_count {
+        for gpu in &self.gpus {
             unsafe {
                 let mut handle: NvmlDevice = std::ptr::null_mut();
-                if (self.get_handle_by_index)(i, &mut handle) != 0 || handle.is_null() {
+                if (self.get_handle_by_index)(gpu.index, &mut handle) != 0 || handle.is_null() {
                     continue;
                 }
-
-                let mut name_buf = [0 as c_char; 96];
-                let name = if (self.get_name)(handle, name_buf.as_mut_ptr(), 95) == 0 {
-                    name_buf[95] = 0;
-                    CStr::from_ptr(name_buf.as_ptr())
-                        .to_string_lossy()
-                        .to_string()
-                } else {
-                    format!("NVIDIA GPU {}", i)
-                };
 
                 let mut util = NvmlUtilization::default();
                 let usage_percent = if (self.get_utilization_rates)(handle, &mut util) == 0 {
@@ -208,8 +225,8 @@ impl NvidiaCollector {
                 });
 
                 devices.push(GpuDevice {
-                    id: format!("nvidia-{}", i),
-                    name,
+                    id: gpu.id.clone(),
+                    name: gpu.name.clone(),
                     driver: "NVIDIA Proprietary".to_string(),
                     usage_percent,
                     vram_total_bytes: vram_total,
@@ -220,8 +237,6 @@ impl NvidiaCollector {
                     mem_clock_mhz,
                     usage_history: Vec::new(),
                     vram_history: Vec::new(),
-                    temp_history: Vec::new(),
-                    power_history: Vec::new(),
                 });
             }
         }

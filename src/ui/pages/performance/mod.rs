@@ -50,7 +50,6 @@ pub(super) fn sanitize_percent(val: f64) -> f64 {
     }
 }
 
-#[allow(dead_code)]
 pub struct PerformancePage {
     container: Box,
     sidebar_list: ListBox,
@@ -60,8 +59,8 @@ pub struct PerformancePage {
     device_signature: (Vec<String>, Vec<String>, Vec<String>),
 
     // Views
-    cpu_view: Rc<RefCell<CpuView>>,
-    memory_view: Rc<RefCell<MemoryView>>,
+    cpu_view: CpuView,
+    memory_view: MemoryView,
     disk_views: Vec<DiskView>,
     network_views: Vec<NetworkView>,
     gpu_views: Vec<GpuView>,
@@ -87,7 +86,6 @@ impl PerformancePage {
         // Barra Lateral de Dispositivos (Sidebar)
         let sidebar_box = Box::new(Orientation::Vertical, 0);
         sidebar_box.set_width_request(290);
-        sidebar_box.set_size_request(290, -1);
         sidebar_box.set_hexpand(false);
         sidebar_box.set_vexpand(true);
         sidebar_box.add_css_class("sidebar-pane");
@@ -129,14 +127,14 @@ impl PerformancePage {
         content_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
 
         // 1. CPU
-        let cpu_view = Rc::new(RefCell::new(CpuView::new(config)));
+        let cpu_view = CpuView::new(config);
         let cpu_scroll = ScrolledWindow::new();
         cpu_scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
         cpu_scroll.set_vscrollbar_policy(gtk4::PolicyType::Automatic);
         cpu_scroll.set_hexpand(true);
         cpu_scroll.set_vexpand(true);
         cpu_scroll.set_min_content_height(400);
-        cpu_scroll.set_child(Some(cpu_view.borrow().widget()));
+        cpu_scroll.set_child(Some(cpu_view.widget()));
         content_stack.add_named(&cpu_scroll, Some("cpu"));
 
         let (cpu_row, cpu_sparkline, cpu_sidebar_lbl) = Self::create_sidebar_row(
@@ -149,14 +147,14 @@ impl PerformancePage {
         sidebar_list.append(&cpu_row);
 
         // 2. Memória
-        let memory_view = Rc::new(RefCell::new(MemoryView::new()));
+        let memory_view = MemoryView::new();
         let mem_scroll = ScrolledWindow::new();
         mem_scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
         mem_scroll.set_vscrollbar_policy(gtk4::PolicyType::Automatic);
         mem_scroll.set_hexpand(true);
         mem_scroll.set_vexpand(true);
         mem_scroll.set_min_content_height(400);
-        mem_scroll.set_child(Some(memory_view.borrow().widget()));
+        mem_scroll.set_child(Some(memory_view.widget()));
         content_stack.add_named(&mem_scroll, Some("memory"));
 
         let (mem_row, mem_sparkline, mem_sidebar_lbl) = Self::create_sidebar_row(
@@ -220,22 +218,94 @@ impl PerformancePage {
         &self.container
     }
 
-    pub fn update(&mut self, snapshot: &SystemSnapshot, show_bits: bool) {
-        let sig = (
-            snapshot.disks.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
-            snapshot.networks.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
-            snapshot.gpus.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
-        );
+    pub fn content_stack(&self) -> &Stack {
+        &self.content_stack
+    }
 
+    fn devices_match(&self, snapshot: &SystemSnapshot) -> bool {
+        let disks_match = self.device_signature.0.len() == snapshot.disks.len()
+            && self
+                .device_signature
+                .0
+                .iter()
+                .zip(snapshot.disks.iter())
+                .all(|(sig, d)| sig == &d.name);
+        let nets_match = self.device_signature.1.len() == snapshot.networks.len()
+            && self
+                .device_signature
+                .1
+                .iter()
+                .zip(snapshot.networks.iter())
+                .all(|(sig, n)| sig == &n.name);
+        let gpus_match = self.device_signature.2.len() == snapshot.gpus.len()
+            && self
+                .device_signature
+                .2
+                .iter()
+                .zip(snapshot.gpus.iter())
+                .all(|(sig, g)| sig == &g.id);
+        disks_match && nets_match && gpus_match
+    }
+
+    pub fn update_active_view(&mut self, snapshot: &SystemSnapshot, show_bits: bool) {
+        let Some(visible) = self.content_stack.visible_child_name() else {
+            return;
+        };
+        let page = visible.as_str();
+        if page == "cpu" {
+            self.cpu_view.update(&snapshot.cpu);
+        } else if page == "memory" {
+            self.memory_view.update(&snapshot.memory);
+        } else if let Some(disk_name) = page.strip_prefix("disk_") {
+            if let Some((idx, d)) = snapshot
+                .disks
+                .iter()
+                .enumerate()
+                .find(|(_, d)| d.name == disk_name)
+            {
+                if let Some(dv) = self.disk_views.get(idx) {
+                    dv.update(d);
+                }
+            }
+        } else if let Some(net_name) = page.strip_prefix("net_") {
+            if let Some((idx, n)) = snapshot
+                .networks
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.name == net_name)
+            {
+                if let Some(nv) = self.network_views.get_mut(idx) {
+                    nv.set_show_bits(show_bits);
+                    nv.update(n);
+                }
+            }
+        } else if let Some(gpu_id) = page.strip_prefix("gpu_") {
+            if let Some((idx, g)) = snapshot
+                .gpus
+                .iter()
+                .enumerate()
+                .find(|(_, g)| g.id == gpu_id)
+            {
+                if let Some(gv) = self.gpu_views.get(idx) {
+                    gv.update(g);
+                }
+            }
+        }
+    }
+
+    pub fn update(&mut self, snapshot: &SystemSnapshot, show_bits: bool) {
         // Inicializar ou reconciliar dispositivos de hardware quando conectados/desconectados
-        if !self.initialized || sig != self.device_signature {
+        if !self.initialized || !self.devices_match(snapshot) {
             self.rebuild_hardware_devices(snapshot, show_bits);
-            self.device_signature = sig;
+            self.device_signature = (
+                snapshot.disks.iter().map(|d| d.name.clone()).collect(),
+                snapshot.networks.iter().map(|n| n.name.clone()).collect(),
+                snapshot.gpus.iter().map(|g| g.id.clone()).collect(),
+            );
             self.initialized = true;
         }
 
-        // 1. Atualizar CPU
-        self.cpu_view.borrow_mut().update(&snapshot.cpu);
+        // 1. Sidebar: atualizar sparklines e rótulos (leve, mantém visão geral viva)
         self.cpu_sparkline.update(&snapshot.cpu.history);
         let cpu_usage = sanitize_percent(snapshot.cpu.overall_usage);
         let cpu_sub = if snapshot.cpu.current_freq_ghz.is_finite() && snapshot.cpu.current_freq_ghz > 0.0 {
@@ -245,8 +315,6 @@ impl PerformancePage {
         };
         set_label_if_changed(&self.cpu_sidebar_lbl, &cpu_sub);
 
-        // 2. Atualizar Memória
-        self.memory_view.borrow().update(&snapshot.memory);
         self.mem_sparkline.update(&snapshot.memory.history);
         let mem_pct = sanitize_percent(snapshot.memory.usage_percent);
         set_label_if_changed(
@@ -254,11 +322,7 @@ impl PerformancePage {
             &format!("{:.0}% ({})", mem_pct, format_bytes(snapshot.memory.used_bytes)),
         );
 
-        // 3. Atualizar Discos
         for (i, d) in snapshot.disks.iter().enumerate() {
-            if let Some(dv) = self.disk_views.get(i) {
-                dv.update(d);
-            }
             if let Some((sp, lbl)) = self.disk_sidebar_items.get(i) {
                 sp.update(&d.active_history);
                 let active_pct = sanitize_percent(d.active_time_percent);
@@ -266,12 +330,7 @@ impl PerformancePage {
             }
         }
 
-        // 4. Atualizar Redes (refletindo show_bits dinamicamente)
         for (i, n) in snapshot.networks.iter().enumerate() {
-            if let Some(nv) = self.network_views.get_mut(i) {
-                nv.set_show_bits(show_bits);
-                nv.update(n);
-            }
             if let Some((sp, lbl)) = self.net_sidebar_items.get(i) {
                 sp.update(&n.rx_history);
                 let rate_str = if show_bits {
@@ -283,17 +342,16 @@ impl PerformancePage {
             }
         }
 
-        // 5. Atualizar GPUs
         for (i, g) in snapshot.gpus.iter().enumerate() {
-            if let Some(gv) = self.gpu_views.get(i) {
-                gv.update(g);
-            }
             if let Some((sp, lbl)) = self.gpu_sidebar_items.get(i) {
                 sp.update(&g.usage_history);
                 let gpu_pct = sanitize_percent(g.usage_percent);
                 set_label_if_changed(lbl, &format!("{:.0}%", gpu_pct));
             }
         }
+
+        // 2. Atualizar somente a view principal atualmente visível no content_stack
+        self.update_active_view(snapshot, show_bits);
     }
 
     fn rebuild_hardware_devices(&mut self, snapshot: &SystemSnapshot, show_bits: bool) {

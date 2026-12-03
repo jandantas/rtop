@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use crate::models::ProcessInfo;
 use crate::telemetry::{read_bytes_into, read_file_into};
 use nix::sys::signal::{kill, Signal};
-use nix::unistd::{Pid, User, Uid};
+use nix::unistd::{geteuid, Pid, Uid, User};
 
 struct PrevProcStat {
     start_time: u64,
@@ -18,10 +19,9 @@ struct PrevProcStat {
 #[derive(Clone)]
 struct StaticProcInfo {
     start_time: u64,
-    cmdline: String,
-    exe_path: String,
+    cmdline: Arc<str>,
+    exe_path: Arc<str>,
     is_app: bool,
-    app_group: String,
 }
 
 struct ParsedStat<'a> {
@@ -39,14 +39,17 @@ pub struct ProcessCollector {
     cur_stats: HashMap<u32, PrevProcStat>,
     static_cache: HashMap<u32, StaticProcInfo>,
     prev_time: Instant,
-    user_cache: HashMap<u32, String>,
+    user_cache: HashMap<u32, Arc<str>>,
     clock_ticks: f64,
     page_size: u64,
+    my_uid: u32,
+    is_root: bool,
     stat_buf: String,
     statm_buf: String,
     io_buf: String,
     cgroup_buf: String,
     cmdline_buf: Vec<u8>,
+    path_buf: PathBuf,
 }
 
 impl ProcessCollector {
@@ -61,6 +64,7 @@ impl ProcessCollector {
 
         let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_size = if ps > 0 { ps as u64 } else { 4096 };
+        let my_uid = geteuid().as_raw();
 
         let mut collector = Self {
             prev_stats: HashMap::with_capacity(512),
@@ -70,11 +74,14 @@ impl ProcessCollector {
             user_cache: HashMap::with_capacity(32),
             clock_ticks,
             page_size,
+            my_uid,
+            is_root: my_uid == 0,
             stat_buf: String::with_capacity(512),
             statm_buf: String::with_capacity(128),
             io_buf: String::with_capacity(256),
             cgroup_buf: String::with_capacity(256),
             cmdline_buf: Vec::with_capacity(512),
+            path_buf: PathBuf::with_capacity(64),
         };
 
         // Amostragem inicial rápida para preencher os ticks base dos processos
@@ -146,10 +153,13 @@ impl ProcessCollector {
                 continue;
             };
 
-            let mut p_dir = entry.path();
-            p_dir.push("stat");
-            let ok = read_file_into(&p_dir, &mut self.stat_buf);
-            p_dir.pop();
+            self.path_buf.clear();
+            self.path_buf.push("/proc");
+            self.path_buf.push(&file_name);
+
+            self.path_buf.push("stat");
+            let ok = read_file_into(&self.path_buf, &mut self.stat_buf);
+            self.path_buf.pop();
             if !ok {
                 continue;
             }
@@ -161,9 +171,16 @@ impl ProcessCollector {
             let total_cpu_time = parsed.utime.saturating_add(parsed.stime);
             let start_time = parsed.start_time;
 
-            p_dir.push("io");
-            let (read_bytes, write_bytes) = Self::read_proc_io(&p_dir, &mut self.io_buf);
-            p_dir.pop();
+            let (read_bytes, write_bytes) = if self.is_root
+                || fs::metadata(&self.path_buf).is_ok_and(|m| m.uid() == self.my_uid)
+            {
+                self.path_buf.push("io");
+                let io = Self::read_proc_io(&self.path_buf, &mut self.io_buf);
+                self.path_buf.pop();
+                io
+            } else {
+                (0, 0)
+            };
 
             self.prev_stats.insert(
                 pid,
@@ -203,12 +220,14 @@ impl ProcessCollector {
                 continue;
             };
 
-            let mut p_dir = entry.path();
+            self.path_buf.clear();
+            self.path_buf.push("/proc");
+            self.path_buf.push(&file_name);
 
             // 1. Lê stat
-            p_dir.push("stat");
-            let ok = read_file_into(&p_dir, &mut self.stat_buf);
-            p_dir.pop();
+            self.path_buf.push("stat");
+            let ok = read_file_into(&self.path_buf, &mut self.stat_buf);
+            self.path_buf.pop();
             if !ok {
                 continue;
             }
@@ -226,8 +245,7 @@ impl ProcessCollector {
                 "T" | "t" => "Stopped",
                 "I" => "Idle",
                 _ => "Sleeping",
-            }
-            .to_string();
+            };
             let ppid = parsed.ppid;
             let total_cpu_time = parsed.utime.saturating_add(parsed.stime);
             let num_threads = parsed.num_threads;
@@ -235,25 +253,25 @@ impl ProcessCollector {
 
             // 2. Lê statm para memória RSS
             let mut rss_bytes = 0u64;
-            p_dir.push("statm");
-            if read_file_into(&p_dir, &mut self.statm_buf) {
+            self.path_buf.push("statm");
+            if read_file_into(&self.path_buf, &mut self.statm_buf) {
                 let mut sm_fields = self.statm_buf.split_whitespace();
                 let _size = sm_fields.next();
                 if let Some(resident) = sm_fields.next().and_then(|s| s.parse::<u64>().ok()) {
                     rss_bytes = resident.saturating_mul(self.page_size);
                 }
             }
-            p_dir.pop();
+            self.path_buf.pop();
 
             // 3. UID via metadata do diretório /proc/[pid] (ignora processo se já encerrou)
-            let Ok(meta) = fs::metadata(&p_dir) else {
+            let Ok(meta) = fs::metadata(&self.path_buf) else {
                 continue;
             };
             let uid = meta.uid();
             let user = self.get_user_name(uid);
             total_threads = total_threads.saturating_add(num_threads);
 
-            // 4. Informações estáticas cacheadas por (pid, start_time): cmdline, exe_path, cgroup/is_app, app_group
+            // 4. Informações estáticas cacheadas por (pid, start_time): cmdline, exe_path, cgroup/is_app
             let static_info = if let Some(cached) = self.static_cache.get(&pid) {
                 if cached.start_time == start_time {
                     Some(cached.clone())
@@ -267,8 +285,8 @@ impl ProcessCollector {
             let static_info = match static_info {
                 Some(info) => info,
                 None => {
-                    p_dir.push("cmdline");
-                    let cmdline = if read_bytes_into(&p_dir, &mut self.cmdline_buf) {
+                    self.path_buf.push("cmdline");
+                    let cmdline: Arc<str> = if read_bytes_into(&self.path_buf, &mut self.cmdline_buf) {
                         let mut cmd = String::new();
                         for part in self.cmdline_buf.split(|&b| b == 0).filter(|p| !p.is_empty()) {
                             if !cmd.is_empty() {
@@ -276,21 +294,21 @@ impl ProcessCollector {
                             }
                             cmd.push_str(&String::from_utf8_lossy(part));
                         }
-                        cmd
+                        Arc::from(cmd)
                     } else {
-                        String::new()
+                        Arc::from("")
                     };
-                    p_dir.pop();
+                    self.path_buf.pop();
 
-                    p_dir.push("exe");
-                    let exe_path = fs::read_link(&p_dir)
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|_| comm.clone());
-                    p_dir.pop();
+                    self.path_buf.push("exe");
+                    let exe_path: Arc<str> = fs::read_link(&self.path_buf)
+                        .map(|p| Arc::from(p.to_string_lossy().as_ref()))
+                        .unwrap_or_else(|_| Arc::from(comm.as_str()));
+                    self.path_buf.pop();
 
-                    p_dir.push("cgroup");
-                    let has_cgroup = read_file_into(&p_dir, &mut self.cgroup_buf);
-                    p_dir.pop();
+                    self.path_buf.push("cgroup");
+                    let has_cgroup = read_file_into(&self.path_buf, &mut self.cgroup_buf);
+                    self.path_buf.pop();
                     let cgroup = if has_cgroup { self.cgroup_buf.as_str() } else { "" };
 
                     let is_app = cgroup.contains("app.slice")
@@ -302,31 +320,26 @@ impl ProcessCollector {
                                 || exe_path.starts_with("/app"))
                             && !comm.starts_with("kworker"));
 
-                    let app_group = if is_app {
-                        Path::new(&exe_path)
-                            .file_name()
-                            .map(|f| f.to_string_lossy().to_string())
-                            .unwrap_or_else(|| comm.clone())
-                    } else {
-                        String::new()
-                    };
-
                     let info = StaticProcInfo {
                         start_time,
                         cmdline,
                         exe_path,
                         is_app,
-                        app_group,
                     };
                     self.static_cache.insert(pid, info.clone());
                     info
                 }
             };
 
-            // 5. Lê I/O (/proc/[pid]/io - retorna (0, 0) em caso de EACCES)
-            p_dir.push("io");
-            let (read_bytes, write_bytes) = Self::read_proc_io(&p_dir, &mut self.io_buf);
-            p_dir.pop();
+            // 5. Lê I/O (/proc/[pid]/io apenas quando acessível ao UID atual)
+            let (read_bytes, write_bytes) = if self.is_root || uid == self.my_uid {
+                self.path_buf.push("io");
+                let io = Self::read_proc_io(&self.path_buf, &mut self.io_buf);
+                self.path_buf.pop();
+                io
+            } else {
+                (0, 0)
+            };
 
             // Cálculo delta CPU e Disco (somente se for a mesma instância do processo via start_time)
             let mut cpu_percent = 0.0;
@@ -383,7 +396,6 @@ impl ProcessCollector {
                 disk_write_bytes_per_sec: disk_write_bps,
                 threads: num_threads,
                 is_app: static_info.is_app,
-                app_group: static_info.app_group,
             });
         }
 
@@ -412,14 +424,14 @@ impl ProcessCollector {
         }
     }
 
-    fn get_user_name(&mut self, uid: u32) -> String {
+    fn get_user_name(&mut self, uid: u32) -> Arc<str> {
         if let Some(name) = self.user_cache.get(&uid) {
             return name.clone();
         }
 
-        let name = match User::from_uid(Uid::from_raw(uid)) {
-            Ok(Some(u)) => u.name,
-            _ => uid.to_string(),
+        let name: Arc<str> = match User::from_uid(Uid::from_raw(uid)) {
+            Ok(Some(u)) => Arc::from(u.name),
+            _ => Arc::from(uid.to_string()),
         };
 
         self.user_cache.insert(uid, name.clone());

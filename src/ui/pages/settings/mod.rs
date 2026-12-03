@@ -10,10 +10,8 @@ use crate::config::AppConfig;
 use crate::telemetry::SamplerController;
 use crate::ui::pages::{cpu_logical_cores_mode, set_cpu_logical_cores_mode};
 
-#[allow(dead_code)]
 pub struct SettingsPage {
     container: ScrolledWindow,
-    config: Rc<RefCell<AppConfig>>,
 }
 
 fn create_settings_row(
@@ -224,7 +222,7 @@ impl SettingsPage {
         clamp.set_child(Some(&content_box));
         container.set_child(Some(&clamp));
 
-        Self { container, config }
+        Self { container }
     }
 
     pub fn widget(&self) -> &ScrolledWindow {

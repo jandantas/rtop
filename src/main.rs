@@ -37,14 +37,17 @@ fn main() {
     let tab_arg = args.tab.clone();
     let rx_clone = rx_snapshots.clone();
     let sampler_clone = sampler_controller.clone();
+    let initial_config = std::cell::RefCell::new(Some(config));
 
     app.connect_activate(move |application| {
         if let Some(win) = application.active_window() {
             win.present();
             return;
         }
+        let cfg = initial_config.borrow_mut().take().unwrap_or_else(AppConfig::load);
         let win = MainWindow::new(
             application,
+            cfg,
             tab_arg.as_deref(),
             rx_clone.clone(),
             sampler_clone.clone(),

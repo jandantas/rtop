@@ -1,6 +1,5 @@
 /target
 /dist
-/_mission_center_ref
 *.deb
 *.rpm
 *.AppImage

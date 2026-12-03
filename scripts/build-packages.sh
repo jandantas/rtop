@@ -80,7 +80,7 @@ cp -v packaging/assets/rtop.desktop "$ARCH_DIST/"
 cp -v packaging/assets/rtop.svg "$ARCH_DIST/"
 
 # Criar tarball da release para makepkg
-tar --exclude="./target" --exclude="./dist" --exclude="./_mission_center_ref" \
+tar --exclude="./target" --exclude="./dist" \
     --exclude="./.git" -czf "$ARCH_DIST/rtop-${VERSION}.tar.gz" -C "$PROJECT_ROOT" .
 echo "✓ Pacote Arch Linux (PKGBUILD + tarball) pronto em dist/arch/"
 

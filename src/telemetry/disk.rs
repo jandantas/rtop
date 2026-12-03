@@ -11,11 +11,22 @@ struct DiskRawStat {
     io_ticks: u64,
 }
 
+#[derive(Clone)]
+struct CachedDisk {
+    name: String,
+    model: String,
+    disk_type: String,
+    total_bytes: u64,
+    mount_points: Vec<String>,
+}
+
 pub struct DiskCollector {
     prev_stats: HashMap<String, DiskRawStat>,
     cur_stats: HashMap<String, DiskRawStat>,
     prev_time: Instant,
     disk_histories: HashMap<String, (Vec<f64>, Vec<f64>, Vec<f64>)>, // (read, write, active)
+    cached_disks: Vec<CachedDisk>,
+    tick_count: u64,
     diskstats_buf: String,
     mounts_buf: String,
     sys_buf: String,
@@ -28,14 +39,45 @@ impl DiskCollector {
             cur_stats: HashMap::new(),
             prev_time: Instant::now(),
             disk_histories: HashMap::new(),
+            cached_disks: Vec::new(),
+            tick_count: 0,
             diskstats_buf: String::with_capacity(4096),
             mounts_buf: String::with_capacity(4096),
             sys_buf: String::with_capacity(256),
         };
+        collector.refresh_disks_cache();
         // Amostragem inicial imediata para estabelecer a linha de base de contadores
         collector.read_diskstats();
         std::mem::swap(&mut collector.prev_stats, &mut collector.cur_stats);
         collector
+    }
+
+    fn refresh_disks_cache(&mut self) {
+        let mounts = self.read_mount_points();
+        let physical_disks = self.discover_disks();
+        let mut cached = Vec::with_capacity(physical_disks.len());
+
+        for (disk_name, model, disk_type, total_bytes) in physical_disks {
+            let mut mount_points: Vec<String> = mounts
+                .iter()
+                .filter(|(dev, _)| Self::dev_belongs_to_disk(dev, &disk_name))
+                .map(|(_, mnt)| mnt.clone())
+                .collect();
+
+            mount_points.sort();
+            mount_points.dedup();
+
+            cached.push(CachedDisk {
+                name: disk_name,
+                model,
+                disk_type,
+                total_bytes,
+                mount_points,
+            });
+        }
+
+        cached.sort_by(|a, b| a.name.cmp(&b.name));
+        self.cached_disks = cached;
     }
 
     pub fn collect(&mut self) -> Vec<DiskDevice> {
@@ -43,19 +85,22 @@ impl DiskCollector {
         let dt = now.duration_since(self.prev_time).as_secs_f64().max(0.001);
         self.prev_time = now;
 
-        let mounts = self.read_mount_points();
+        if self.tick_count > 0 && self.tick_count % 5 == 0 {
+            self.refresh_disks_cache();
+        }
+        self.tick_count = self.tick_count.wrapping_add(1);
+
         self.read_diskstats();
-        let physical_disks = self.discover_disks();
 
-        let mut devices = Vec::with_capacity(physical_disks.len());
+        let mut devices = Vec::with_capacity(self.cached_disks.len());
 
-        for (disk_name, model, disk_type, size_bytes) in physical_disks {
+        for disk in &self.cached_disks {
             let mut read_bps = 0.0;
             let mut write_bps = 0.0;
             let mut active_pct = 0.0;
 
-            if let Some(cur) = self.cur_stats.get(&disk_name) {
-                if let Some(prev) = self.prev_stats.get(&disk_name) {
+            if let Some(cur) = self.cur_stats.get(&disk.name) {
+                if let Some(prev) = self.prev_stats.get(&disk.name) {
                     let r_delta = cur.read_bytes.saturating_sub(prev.read_bytes) as f64;
                     let w_delta = cur.write_bytes.saturating_sub(prev.write_bytes) as f64;
                     let io_delta_ms = cur.io_ticks.saturating_sub(prev.io_ticks) as f64;
@@ -78,7 +123,7 @@ impl DiskCollector {
                 }
             }
 
-            let histories = self.disk_histories.entry(disk_name.clone()).or_insert_with(|| {
+            let histories = self.disk_histories.entry(disk.name.clone()).or_insert_with(|| {
                 (vec![0.0; 60], vec![0.0; 60], vec![0.0; 60])
             });
 
@@ -86,22 +131,12 @@ impl DiskCollector {
             push_history(&mut histories.1, write_bps / (1024.0 * 1024.0)); // MB/s
             push_history(&mut histories.2, active_pct);
 
-            // Resolução inteligente de pontos de montagem (inclui partições diretas e volumes LVM/DM)
-            let mut disk_mounts: Vec<String> = mounts
-                .iter()
-                .filter(|(dev, _)| Self::dev_belongs_to_disk(dev, &disk_name))
-                .map(|(_, mnt)| mnt.clone())
-                .collect();
-
-            disk_mounts.sort();
-            disk_mounts.dedup();
-
             devices.push(DiskDevice {
-                name: disk_name,
-                model,
-                disk_type,
-                total_bytes: size_bytes,
-                mount_points: disk_mounts,
+                name: disk.name.clone(),
+                model: disk.model.clone(),
+                disk_type: disk.disk_type.clone(),
+                total_bytes: disk.total_bytes,
+                mount_points: disk.mount_points.clone(),
                 read_bytes_per_sec: read_bps,
                 write_bytes_per_sec: write_bps,
                 active_time_percent: active_pct,
@@ -115,8 +150,6 @@ impl DiskCollector {
         self.disk_histories
             .retain(|name, _| devices.iter().any(|d| &d.name == name));
 
-        // Ordena por nome
-        devices.sort_by(|a, b| a.name.cmp(&b.name));
         devices
     }
 
@@ -266,6 +299,9 @@ impl DiskCollector {
         for line in self.diskstats_buf.lines() {
             let mut parts = line.split_whitespace();
             let Some(name) = parts.nth(2) else { continue };
+            if !self.cached_disks.iter().any(|d| d.name == name) {
+                continue;
+            }
             let Some(sr_str) = parts.nth(2) else { continue };
             let Some(sw_str) = parts.nth(3) else { continue };
             let Some(io_str) = parts.nth(2) else { continue };

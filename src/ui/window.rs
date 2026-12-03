@@ -208,13 +208,30 @@ fn connect_tab_button(
     tab_name: &'static str,
     stack: &Stack,
     config: &Rc<RefCell<AppConfig>>,
+    perf_page: &Rc<RefCell<PerformancePage>>,
+    apps_page: &Rc<AppsPage>,
+    latest_snapshot: &Rc<RefCell<Option<SystemSnapshot>>>,
 ) {
     let stack = stack.clone();
     let config = config.clone();
+    let perf_page = perf_page.clone();
+    let apps_page = apps_page.clone();
+    let latest_snapshot = latest_snapshot.clone();
+
     btn.connect_toggled(move |b| {
         if b.is_active() {
             stack.set_visible_child_name(tab_name);
             config.borrow_mut().update_last_tab(tab_name);
+            if let Some(ref snap) = *latest_snapshot.borrow() {
+                if tab_name == "performance" {
+                    let show_bits = config.borrow().network_in_bits;
+                    if let Ok(mut p) = perf_page.try_borrow_mut() {
+                        p.update(snap, show_bits);
+                    }
+                } else if tab_name == "apps" {
+                    apps_page.update_processes(&snap.processes);
+                }
+            }
         }
     });
 }
@@ -222,11 +239,12 @@ fn connect_tab_button(
 impl MainWindow {
     pub fn new(
         app: &adw::Application,
+        initial_config: AppConfig,
         initial_tab: Option<&str>,
         rx_snapshots: Receiver<SystemSnapshot>,
         sampler: Arc<SamplerController>,
     ) -> Self {
-        let config = Rc::new(RefCell::new(AppConfig::load()));
+        let config = Rc::new(RefCell::new(initial_config));
 
         // Aplicar CSS customizado adaptativo para temas claro e escuro
         let provider = gtk4::CssProvider::new();
@@ -304,17 +322,39 @@ impl MainWindow {
         stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
 
         let perf_page = Rc::new(RefCell::new(PerformancePage::new(config.clone())));
-        let apps_page = Rc::new(RefCell::new(AppsPage::new()));
-        let serv_page = Rc::new(RefCell::new(ServicesPage::new()));
-        let sett_page = Rc::new(RefCell::new(SettingsPage::new(config.clone(), sampler)));
+        let apps_page = Rc::new(AppsPage::new());
+        let serv_page = ServicesPage::new();
+        let sett_page = SettingsPage::new(config.clone(), sampler);
 
         stack.add_named(perf_page.borrow().widget(), Some("performance"));
-        stack.add_named(apps_page.borrow().widget(), Some("apps"));
-        stack.add_named(serv_page.borrow().widget(), Some("services"));
-        stack.add_named(sett_page.borrow().widget(), Some("settings"));
+        stack.add_named(apps_page.widget(), Some("apps"));
+        stack.add_named(serv_page.widget(), Some("services"));
+        stack.add_named(sett_page.widget(), Some("settings"));
 
         main_box.append(&stack);
         window.set_content(Some(&main_box));
+
+        let latest_snapshot: Rc<RefCell<Option<SystemSnapshot>>> = Rc::new(RefCell::new(None));
+
+        // Atualiza imediatamente a sub-view selecionada na sidebar de Desempenho usando o último snapshot
+        {
+            let perf_weak = Rc::downgrade(&perf_page);
+            let snap_clone = latest_snapshot.clone();
+            let cfg_clone = config.clone();
+            perf_page
+                .borrow()
+                .content_stack()
+                .connect_visible_child_name_notify(move |_| {
+                    if let (Some(perf_rc), Some(ref snap)) =
+                        (perf_weak.upgrade(), &*snap_clone.borrow())
+                    {
+                        if let Ok(mut p) = perf_rc.try_borrow_mut() {
+                            let show_bits = cfg_clone.borrow().network_in_bits;
+                            p.update_active_view(snap, show_bits);
+                        }
+                    }
+                });
+        }
 
         // Determinar aba inicial ANTES dos listeners para liberar o borrow
         let tab_to_open = {
@@ -329,10 +369,42 @@ impl MainWindow {
         };
 
         // 3. Conectar Botões de Navegação
-        connect_tab_button(&btn_perf, "performance", &stack, &config);
-        connect_tab_button(&btn_apps, "apps", &stack, &config);
-        connect_tab_button(&btn_serv, "services", &stack, &config);
-        connect_tab_button(&btn_sett, "settings", &stack, &config);
+        connect_tab_button(
+            &btn_perf,
+            "performance",
+            &stack,
+            &config,
+            &perf_page,
+            &apps_page,
+            &latest_snapshot,
+        );
+        connect_tab_button(
+            &btn_apps,
+            "apps",
+            &stack,
+            &config,
+            &perf_page,
+            &apps_page,
+            &latest_snapshot,
+        );
+        connect_tab_button(
+            &btn_serv,
+            "services",
+            &stack,
+            &config,
+            &perf_page,
+            &apps_page,
+            &latest_snapshot,
+        );
+        connect_tab_button(
+            &btn_sett,
+            "settings",
+            &stack,
+            &config,
+            &perf_page,
+            &apps_page,
+            &latest_snapshot,
+        );
 
         // Ativar aba inicial
         match tab_to_open.as_str() {
@@ -342,16 +414,28 @@ impl MainWindow {
             _ => btn_perf.set_active(true),
         }
 
-        // 4. Receber snapshots do canal assíncrono na thread principal do GTK
+        // 4. Receber snapshots do canal assíncrono na thread principal do GTK (atualiza somente a aba visível)
         let p_perf = perf_page;
         let p_apps = apps_page;
         let cfg_listener = config;
+        let stack_listener = stack;
+        let snap_listener = latest_snapshot;
 
         glib::spawn_future_local(async move {
             while let Ok(snapshot) = rx_snapshots.recv().await {
-                let show_bits = cfg_listener.borrow().network_in_bits;
-                p_perf.borrow_mut().update(&snapshot, show_bits);
-                p_apps.borrow().update_processes(&snapshot.processes);
+                let active_tab = stack_listener
+                    .visible_child_name()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+
+                if active_tab == "performance" {
+                    let show_bits = cfg_listener.borrow().network_in_bits;
+                    p_perf.borrow_mut().update(&snapshot, show_bits);
+                } else if active_tab == "apps" {
+                    p_apps.update_processes(&snapshot.processes);
+                }
+
+                *snap_listener.borrow_mut() = Some(snapshot);
             }
         });
 

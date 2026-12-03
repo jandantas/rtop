@@ -13,7 +13,6 @@ finish-args:
   - --system-talk-name=org.freedesktop.systemd1
   - --filesystem=/proc:ro
   - --filesystem=/sys:ro
-  - --talk-name=org.freedesktop.Notifications
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
@@ -28,6 +27,7 @@ modules:
       - cargo --offline build --release --verbose
       - install -Dm755 target/release/rtop /app/bin/rtop
       - install -Dm644 packaging/assets/rtop.desktop /app/share/applications/io.github.rtop.Rtop.desktop
+      - sed -i 's/^Icon=rtop$/Icon=io.github.rtop.Rtop/' /app/share/applications/io.github.rtop.Rtop.desktop
       - install -Dm644 packaging/assets/rtop.svg /app/share/icons/hicolor/scalable/apps/io.github.rtop.Rtop.svg
     sources:
       - type: dir

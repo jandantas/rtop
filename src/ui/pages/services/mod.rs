@@ -16,7 +16,7 @@ use glib::Object;
 
 use crate::models::ServiceUnit;
 use crate::services::SystemdService;
-use crate::ui::pages::{create_icon_button, set_label_if_changed};
+use crate::ui::pages::{attach_row_updater, create_icon_button, set_label_if_changed};
 use details_dialog::show_service_details;
 
 mod imp {
@@ -25,10 +25,6 @@ mod imp {
 
     #[derive(Default)]
     pub struct ServiceRowObject {
-        pub id: RefCell<String>,
-        pub description: RefCell<String>,
-        pub active_state: RefCell<String>,
-        pub sub_state: RefCell<String>,
         pub unit: RefCell<ServiceUnit>,
     }
 
@@ -54,53 +50,37 @@ glib::wrapper! {
 impl ServiceRowObject {
     pub fn new(unit: ServiceUnit) -> Self {
         let obj: Self = Object::builder().build();
-        *obj.imp().id.borrow_mut() = unit.id.clone();
-        *obj.imp().description.borrow_mut() = unit.description.clone();
-        *obj.imp().active_state.borrow_mut() = unit.active_state.clone();
-        *obj.imp().sub_state.borrow_mut() = unit.sub_state.clone();
         *obj.imp().unit.borrow_mut() = unit;
         obj
     }
 
     pub fn update(&self, unit: ServiceUnit) -> bool {
-        let imp = self.imp();
-        let desc_changed = *imp.description.borrow() != unit.description;
-        let act_changed = *imp.active_state.borrow() != unit.active_state;
-        let sub_changed = *imp.sub_state.borrow() != unit.sub_state;
+        let changed = {
+            let mut cur = self.imp().unit.borrow_mut();
+            let desc_changed = cur.description != unit.description;
+            let act_changed = cur.active_state != unit.active_state;
+            let sub_changed = cur.sub_state != unit.sub_state;
+            let load_changed = cur.load_state != unit.load_state;
+            if desc_changed || act_changed || sub_changed || load_changed {
+                *cur = unit;
+                true
+            } else {
+                false
+            }
+        };
 
-        if desc_changed {
-            *imp.description.borrow_mut() = unit.description.clone();
-        }
-        if act_changed {
-            *imp.active_state.borrow_mut() = unit.active_state.clone();
-        }
-        if sub_changed {
-            *imp.sub_state.borrow_mut() = unit.sub_state.clone();
-        }
-        *imp.unit.borrow_mut() = unit;
-
-        if desc_changed || act_changed || sub_changed {
+        if changed {
             self.emit_by_name::<()>("updated", &[]);
-            true
-        } else {
-            false
         }
+        changed
+    }
+
+    pub fn with_unit<R>(&self, f: impl FnOnce(&ServiceUnit) -> R) -> R {
+        f(&self.imp().unit.borrow())
     }
 
     pub fn id(&self) -> String {
-        self.imp().id.borrow().clone()
-    }
-
-    pub fn description(&self) -> String {
-        self.imp().description.borrow().clone()
-    }
-
-    pub fn active_state(&self) -> String {
-        self.imp().active_state.borrow().clone()
-    }
-
-    pub fn sub_state(&self) -> String {
-        self.imp().sub_state.borrow().clone()
+        self.imp().unit.borrow().id.clone()
     }
 
     pub fn unit(&self) -> ServiceUnit {
@@ -137,52 +117,6 @@ struct ReloadContext {
     btn_details: Button,
 }
 
-fn attach_service_row_updater<F>(factory: &SignalListItemFactory, apply: F)
-where
-    F: Fn(&gtk4::ListItem, &ServiceRowObject) + Clone + 'static,
-{
-    let handlers: Rc<RefCell<HashMap<usize, (ServiceRowObject, glib::SignalHandlerId)>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-
-    let h_bind = handlers.clone();
-    factory.connect_bind(move |_, list_item| {
-        let Some(item) = list_item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let Some(row) = item.item().and_downcast::<ServiceRowObject>() else {
-            return;
-        };
-        apply(item, &row);
-
-        let key = item.as_ptr() as usize;
-        if let Some((old_row, old_id)) = h_bind.borrow_mut().remove(&key) {
-            old_row.disconnect(old_id);
-        }
-
-        let item_weak = item.downgrade();
-        let apply_cb = apply.clone();
-        let id = row.connect_local("updated", false, move |args| {
-            if let (Some(it), Some(val)) = (item_weak.upgrade(), args.first()) {
-                if let Ok(r) = val.get::<ServiceRowObject>() {
-                    apply_cb(&it, &r);
-                }
-            }
-            None
-        });
-        h_bind.borrow_mut().insert(key, (row, id));
-    });
-
-    factory.connect_unbind(move |_, list_item| {
-        let Some(item) = list_item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let key = item.as_ptr() as usize;
-        if let Some((old_row, old_id)) = handlers.borrow_mut().remove(&key) {
-            old_row.disconnect(old_id);
-        }
-    });
-}
-
 fn apply_state_css_class(widget: &impl IsA<gtk4::Widget>, active_state: &str) {
     widget.remove_css_class("success");
     widget.remove_css_class("error");
@@ -194,21 +128,8 @@ fn apply_state_css_class(widget: &impl IsA<gtk4::Widget>, active_state: &str) {
     }
 }
 
-#[allow(dead_code)]
 pub struct ServicesPage {
     container: Box,
-    h1_label: Label,
-    search_entry: SearchEntry,
-    list_store: gio::ListStore,
-    selection_model: SingleSelection,
-    selected_service: Rc<RefCell<Option<ServiceUnit>>>,
-    current_filter: Rc<RefCell<FilterStatus>>,
-
-    btn_start: Button,
-    btn_stop: Button,
-    btn_restart: Button,
-    btn_details: Button,
-    btn_refresh: Button,
 }
 
 impl ServicesPage {
@@ -271,35 +192,36 @@ impl ServicesPage {
         let list_store = gio::ListStore::new::<ServiceRowObject>();
         let current_filter = Rc::new(RefCell::new(FilterStatus::All));
 
+        let query_lower = Rc::new(RefCell::new(String::new()));
         let cur_filter_clone = current_filter.clone();
-        let search_clone = search_entry.clone();
+        let query_filter = query_lower.clone();
 
         let custom_filter = CustomFilter::new(move |obj| {
             let Some(row) = obj.downcast_ref::<ServiceRowObject>() else {
                 return false;
             };
             let status = *cur_filter_clone.borrow();
-            let act = row.active_state();
+            let q = query_filter.borrow();
 
-            let matches_status = match status {
-                FilterStatus::All => true,
-                FilterStatus::Running => act == "active",
-                FilterStatus::Stopped => act == "inactive",
-                FilterStatus::Failed => act == "failed",
-            };
+            row.with_unit(|unit| {
+                let matches_status = match status {
+                    FilterStatus::All => true,
+                    FilterStatus::Running => unit.active_state == "active",
+                    FilterStatus::Stopped => unit.active_state == "inactive",
+                    FilterStatus::Failed => unit.active_state == "failed",
+                };
 
-            if !matches_status {
-                return false;
-            }
+                if !matches_status {
+                    return false;
+                }
 
-            let query = search_clone.text().to_lowercase();
-            if query.is_empty() {
-                return true;
-            }
+                if q.is_empty() {
+                    return true;
+                }
 
-            let id = row.id().to_lowercase();
-            let desc = row.description().to_lowercase();
-            id.contains(&query) || desc.contains(&query)
+                unit.id.to_lowercase().contains(q.as_str())
+                    || unit.description.to_lowercase().contains(q.as_str())
+            })
         });
 
         let filter_model = FilterListModel::new(Some(list_store.clone()), Some(custom_filter.clone()));
@@ -325,7 +247,9 @@ impl ServicesPage {
         connect_filter_btn(&btn_filter_failed, FilterStatus::Failed);
 
         let cf_srch = custom_filter.clone();
-        search_entry.connect_search_changed(move |_| {
+        let query_cb = query_lower;
+        search_entry.connect_search_changed(move |entry| {
+            *query_cb.borrow_mut() = entry.text().to_lowercase();
             cf_srch.changed(gtk4::FilterChange::Different);
         });
 
@@ -351,7 +275,7 @@ impl ServicesPage {
             hbox.append(&lbl);
             item.set_child(Some(&hbox));
         });
-        attach_service_row_updater(&col_id_factory, |item, row| {
+        attach_row_updater(&col_id_factory, |item, row: &ServiceRowObject| {
             let Some(hbox) = item.child().and_downcast::<Box>() else {
                 return;
             };
@@ -362,19 +286,20 @@ impl ServicesPage {
                 return;
             };
 
-            let state = row.active_state();
-            let icon = if state == "active" {
-                "emblem-ok-symbolic"
-            } else if state == "failed" {
-                "dialog-error-symbolic"
-            } else {
-                "media-playback-stop-symbolic"
-            };
-            if img.icon_name().as_deref() != Some(icon) {
-                img.set_icon_name(Some(icon));
-            }
-            apply_state_css_class(&img, &state);
-            set_label_if_changed(&lbl, &row.id());
+            row.with_unit(|unit| {
+                let icon = if unit.active_state == "active" {
+                    "emblem-ok-symbolic"
+                } else if unit.active_state == "failed" {
+                    "dialog-error-symbolic"
+                } else {
+                    "media-playback-stop-symbolic"
+                };
+                if img.icon_name().as_deref() != Some(icon) {
+                    img.set_icon_name(Some(icon));
+                }
+                apply_state_css_class(&img, &unit.active_state);
+                set_label_if_changed(&lbl, &unit.id);
+            });
         });
         let col_id = ColumnViewColumn::new(Some("Nome da Unidade"), Some(col_id_factory));
         col_id.set_expand(true);
@@ -392,11 +317,13 @@ impl ServicesPage {
             lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             item.set_child(Some(&lbl));
         });
-        attach_service_row_updater(&col_desc_factory, |item, row| {
+        attach_row_updater(&col_desc_factory, |item, row: &ServiceRowObject| {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
-            set_label_if_changed(&lbl, &row.description());
+            row.with_unit(|unit| {
+                set_label_if_changed(&lbl, &unit.description);
+            });
         });
         let col_desc = ColumnViewColumn::new(Some("Descrição"), Some(col_desc_factory));
         col_desc.set_expand(true);
@@ -414,13 +341,14 @@ impl ServicesPage {
             lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             item.set_child(Some(&lbl));
         });
-        attach_service_row_updater(&col_stat_factory, |item, row| {
+        attach_row_updater(&col_stat_factory, |item, row: &ServiceRowObject| {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
-            let state = row.active_state();
-            apply_state_css_class(&lbl, &state);
-            set_label_if_changed(&lbl, &format!("{} ({})", state, row.sub_state()));
+            row.with_unit(|unit| {
+                apply_state_css_class(&lbl, &unit.active_state);
+                set_label_if_changed(&lbl, &format!("{} ({})", unit.active_state, unit.sub_state));
+            });
         });
         let col_stat = ColumnViewColumn::new(Some("Status"), Some(col_stat_factory));
         col_stat.set_fixed_width(150);
@@ -490,16 +418,16 @@ impl ServicesPage {
         });
 
         let reload_ctx = ReloadContext {
-            store: list_store.clone(),
-            h1: h1_label.clone(),
+            store: list_store,
+            h1: h1_label,
             filter: custom_filter,
-            selection: selection_model.clone(),
+            selection: selection_model,
             scrolled,
-            selected_service: selected_service.clone(),
-            btn_start: btn_start.clone(),
-            btn_stop: btn_stop.clone(),
-            btn_restart: btn_restart.clone(),
-            btn_details: btn_details.clone(),
+            selected_service,
+            btn_start,
+            btn_stop,
+            btn_restart,
+            btn_details,
         };
 
         // Ações de Iniciar, Parar e Reiniciar com reload automático na thread principal após concluir
@@ -533,13 +461,13 @@ impl ServicesPage {
             });
         };
 
-        connect_action(&btn_start, ServiceAction::Start);
-        connect_action(&btn_stop, ServiceAction::Stop);
-        connect_action(&btn_restart, ServiceAction::Restart);
+        connect_action(&reload_ctx.btn_start, ServiceAction::Start);
+        connect_action(&reload_ctx.btn_stop, ServiceAction::Stop);
+        connect_action(&reload_ctx.btn_restart, ServiceAction::Restart);
 
-        let sel_det = selected_service.clone();
+        let sel_det = reload_ctx.selected_service.clone();
         let root_box = container.clone();
-        btn_details.connect_clicked(move |_| {
+        reload_ctx.btn_details.connect_clicked(move |_| {
             if let Some(ref s) = *sel_det.borrow() {
                 if let Some(root) = root_box.root() {
                     if let Ok(win) = root.downcast::<gtk4::Window>() {
@@ -557,20 +485,7 @@ impl ServicesPage {
         // Carga inicial assíncrona
         Self::reload_services(reload_ctx);
 
-        Self {
-            container,
-            h1_label,
-            search_entry,
-            list_store,
-            selection_model,
-            selected_service,
-            current_filter,
-            btn_start,
-            btn_stop,
-            btn_restart,
-            btn_details,
-            btn_refresh,
-        }
+        Self { container }
     }
 
     pub fn widget(&self) -> &Box {
@@ -598,14 +513,17 @@ impl ServicesPage {
                     let vadj = ctx.scrolled.vadjustment();
                     let saved_scroll = vadj.value();
 
-                    let mut incoming: HashMap<String, ServiceUnit> =
-                        services.iter().cloned().map(|s| (s.id.clone(), s)).collect();
+                    let mut incoming: HashMap<String, ServiceUnit> = services
+                        .into_iter()
+                        .map(|s| (s.id.clone(), s))
+                        .collect();
                     let mut any_changed = false;
 
                     for i in (0..ctx.store.n_items()).rev() {
                         if let Some(obj) = ctx.store.item(i) {
                             if let Ok(row) = obj.downcast::<ServiceRowObject>() {
-                                if let Some(unit) = incoming.remove(&row.id()) {
+                                let row_id = row.id();
+                                if let Some(unit) = incoming.remove(&row_id) {
                                     any_changed |= row.update(unit);
                                 } else {
                                     ctx.store.remove(i);
@@ -615,11 +533,10 @@ impl ServicesPage {
                     }
 
                     if !incoming.is_empty() {
-                        let new_rows: Vec<ServiceRowObject> = services
-                            .into_iter()
-                            .filter(|s| incoming.contains_key(&s.id))
-                            .map(ServiceRowObject::new)
-                            .collect();
+                        let mut added: Vec<ServiceUnit> = incoming.into_values().collect();
+                        added.sort_by(|a, b| a.id.cmp(&b.id));
+                        let new_rows: Vec<ServiceRowObject> =
+                            added.into_iter().map(ServiceRowObject::new).collect();
                         ctx.store.splice(ctx.store.n_items(), 0, &new_rows);
                     }
 

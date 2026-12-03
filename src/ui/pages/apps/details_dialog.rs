@@ -44,7 +44,7 @@ pub fn show_process_details(parent: &Window, proc: &ProcessInfo) {
     let status_badge = Label::new(Some(if proc.status.is_empty() {
         "Desconhecido"
     } else {
-        &proc.status
+        proc.status
     }));
     status_badge.add_css_class("badge-pill");
     status_badge.set_valign(gtk4::Align::Center);
@@ -106,8 +106,8 @@ pub fn show_process_details(parent: &Window, proc: &ProcessInfo) {
     list_box.set_margin_bottom(4);
 
     let rows = [
-        ("Status", proc.status.as_str()),
-        ("Usuário", proc.user.as_str()),
+        ("Status", proc.status),
+        ("Usuário", proc.user.as_ref()),
     ];
 
     let add_row = |parent_box: &Box, label: &str, value: &str, with_sep: bool| {

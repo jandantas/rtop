@@ -4,6 +4,7 @@ use gtk4::cairo::{Context, LineCap, LineJoin, LinearGradient};
 use gtk4::prelude::*;
 use gtk4::DrawingArea;
 use libadwaita as adw;
+use super::cairo_utils::{draw_rounded_rect, point_coords, sanitize_value, trace_smooth_segments};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ColorRgb {
@@ -20,14 +21,10 @@ impl ColorRgb {
     pub const TEAL: Self = Self { r: 0.114, g: 0.631, b: 0.608 };   // #1d999b
 }
 
-#[allow(dead_code)]
 pub struct RealtimeGraph {
     area: DrawingArea,
     series1: Rc<RefCell<Vec<f64>>>,
     series2: Rc<RefCell<Vec<f64>>>,
-    color1: ColorRgb,
-    color2: Option<ColorRgb>,
-    max_value: Rc<RefCell<Option<f64>>>,
     unit_label: Rc<RefCell<String>>,
 }
 
@@ -41,12 +38,10 @@ impl RealtimeGraph {
 
         let series1 = Rc::new(RefCell::new(vec![0.0; 60]));
         let series2 = Rc::new(RefCell::new(vec![0.0; 60]));
-        let max_value = Rc::new(RefCell::new(fixed_max));
         let unit_label = Rc::new(RefCell::new(unit.to_string()));
 
         let s1_clone = series1.clone();
         let s2_clone = series2.clone();
-        let max_clone = max_value.clone();
         let unit_clone = unit_label.clone();
 
         area.set_draw_func(move |_, cr, width, height| {
@@ -59,7 +54,7 @@ impl RealtimeGraph {
                 &s2_clone.borrow(),
                 color1,
                 color2,
-                *max_clone.borrow(),
+                fixed_max,
                 &unit_clone.borrow(),
                 is_dark,
             );
@@ -69,9 +64,6 @@ impl RealtimeGraph {
             area,
             series1,
             series2,
-            color1,
-            color2,
-            max_value,
             unit_label,
         }
     }
@@ -84,12 +76,12 @@ impl RealtimeGraph {
         if !data1.is_empty() {
             let mut s1 = self.series1.borrow_mut();
             s1.clear();
-            s1.extend(data1.iter().map(|&v| Self::sanitize_value(v)));
+            s1.extend(data1.iter().map(|&v| sanitize_value(v)));
         }
         if let Some(d2) = data2 {
             let mut s2 = self.series2.borrow_mut();
             s2.clear();
-            s2.extend(d2.iter().map(|&v| Self::sanitize_value(v)));
+            s2.extend(d2.iter().map(|&v| sanitize_value(v)));
         }
         self.area.queue_draw();
     }
@@ -106,15 +98,6 @@ impl RealtimeGraph {
     pub fn set_content_height(&self, height: i32) {
         self.area.set_content_height(height);
         self.area.set_size_request(-1, (height - 30).max(100));
-    }
-
-    #[inline]
-    fn sanitize_value(val: f64) -> f64 {
-        if val.is_finite() {
-            val.max(0.0)
-        } else {
-            0.0
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -144,7 +127,7 @@ impl RealtimeGraph {
         let radius = 8.0;
 
         // Fundo do gráfico com cantos arredondados adaptado ao tema
-        Self::draw_rounded_rect(cr, margin_left, margin_top, graph_w, graph_h, radius);
+        draw_rounded_rect(cr, margin_left, margin_top, graph_w, graph_h, radius);
         if is_dark {
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.22);
         } else {
@@ -181,7 +164,7 @@ impl RealtimeGraph {
 
         // Limitar curvas e grades ao interior arredondado
         let _ = cr.save();
-        Self::draw_rounded_rect(cr, margin_left, margin_top, graph_w, graph_h, radius);
+        draw_rounded_rect(cr, margin_left, margin_top, graph_w, graph_h, radius);
         cr.clip();
 
         // Grade horizontal e vertical sutis (tracejada)
@@ -213,11 +196,11 @@ impl RealtimeGraph {
 
         // Desenhar Série 2 primeiro (se houver)
         if let Some(col2) = c2 {
-            Self::draw_curve(cr, s2, margin_left, margin_top, graph_w, graph_h, max_val, col2, true);
+            Self::draw_curve(cr, s2, margin_left, margin_top, graph_w, graph_h, max_val, col2);
         }
 
         // Desenhar Série 1
-        Self::draw_curve(cr, s1, margin_left, margin_top, graph_w, graph_h, max_val, c1, true);
+        Self::draw_curve(cr, s1, margin_left, margin_top, graph_w, graph_h, max_val, c1);
 
         let _ = cr.restore();
 
@@ -229,7 +212,7 @@ impl RealtimeGraph {
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
         }
         cr.set_line_width(1.0);
-        Self::draw_rounded_rect(
+        draw_rounded_rect(
             cr,
             margin_left + 0.5,
             margin_top + 0.5,
@@ -274,7 +257,7 @@ impl RealtimeGraph {
     }
 
     fn format_scale_value(val: f64, unit: &str) -> String {
-        let v = Self::sanitize_value(val);
+        let v = sanitize_value(val);
 
         match unit {
             "B/s" => {
@@ -361,91 +344,6 @@ impl RealtimeGraph {
         }
     }
 
-    #[inline]
-    fn point_coords(
-        idx: usize,
-        val: f64,
-        step: f64,
-        x_off: f64,
-        y_off: f64,
-        h: f64,
-        max_val: f64,
-    ) -> (f64, f64) {
-        let safe_val = Self::sanitize_value(val);
-        let safe_max = if max_val.is_finite() && max_val > 0.0 {
-            max_val
-        } else {
-            1.0
-        };
-        let x = x_off + idx as f64 * step;
-        let ratio = (safe_val / safe_max).clamp(0.0, 1.0);
-        let y = y_off + h - (ratio * h);
-        (x, y)
-    }
-
-    /// Emite segmentos suaves Catmull-Rom convertidos para Bézier cúbica com clamping
-    /// rigoroso em `[y_off, y_off + h]` para impedir overshoot negativo ou acima do máximo.
-    fn trace_smooth_segments(
-        cr: &Context,
-        data: &[f64],
-        x_off: f64,
-        y_off: f64,
-        w: f64,
-        h: f64,
-        max_val: f64,
-    ) {
-        let n = data.len();
-        if n <= 1 {
-            return;
-        }
-
-        let step = w / ((n - 1) as f64);
-        let y_min = y_off;
-        let y_max = y_off + h;
-
-        if n == 2 {
-            let (x1, y1) = Self::point_coords(1, data[1], step, x_off, y_off, h, max_val);
-            cr.line_to(x1, y1);
-            return;
-        }
-
-        for i in 0..(n - 1) {
-            let idx0 = i.saturating_sub(1);
-            let idx1 = i;
-            let idx2 = i + 1;
-            let idx3 = (i + 2).min(n - 1);
-
-            let (x0, y0) = Self::point_coords(idx0, data[idx0], step, x_off, y_off, h, max_val);
-            let (x1, y1) = Self::point_coords(idx1, data[idx1], step, x_off, y_off, h, max_val);
-            let (x2, y2) = Self::point_coords(idx2, data[idx2], step, x_off, y_off, h, max_val);
-            let (x3, y3) = Self::point_coords(idx3, data[idx3], step, x_off, y_off, h, max_val);
-
-            let c1_x = (x1 + (x2 - x0) / 6.0).clamp(x1, x2);
-            let c2_x = (x2 - (x3 - x1) / 6.0).clamp(x1, x2);
-
-            // Mantém platôs perfeitamente planos e impede overshoot fora de [y_min, y_max]
-            let (c1_y, c2_y) = if (y1 - y2).abs() < 1e-6 {
-                (y1, y2)
-            } else {
-                let raw_c1_y = y1 + (y2 - y0) / 6.0;
-                let raw_c2_y = y2 - (y3 - y1) / 6.0;
-                (raw_c1_y.clamp(y_min, y_max), raw_c2_y.clamp(y_min, y_max))
-            };
-
-            if c1_x.is_finite()
-                && c1_y.is_finite()
-                && c2_x.is_finite()
-                && c2_y.is_finite()
-                && x2.is_finite()
-                && y2.is_finite()
-            {
-                cr.curve_to(c1_x, c1_y, c2_x, c2_y, x2, y2);
-            } else {
-                cr.line_to(x2, y2);
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn draw_curve(
         cr: &Context,
@@ -456,7 +354,6 @@ impl RealtimeGraph {
         h: f64,
         max_val: f64,
         color: ColorRgb,
-        fill_gradient: bool,
     ) {
         if data.is_empty() {
             return;
@@ -464,36 +361,36 @@ impl RealtimeGraph {
 
         let n = data.len();
         let step = w / ((n - 1).max(1) as f64);
-        let (first_x, first_y) = Self::point_coords(0, data[0], step, x_off, y_off, h, max_val);
+        let y_min = y_off;
+        let y_max = y_off + h;
+        let (first_x, first_y) = point_coords(0, data[0], step, x_off, y_min, y_max, max_val);
         let (last_x, last_y) = if n == 1 {
             (x_off + w, first_y)
         } else {
-            Self::point_coords(n - 1, data[n - 1], step, x_off, y_off, h, max_val)
+            point_coords(n - 1, data[n - 1], step, x_off, y_min, y_max, max_val)
         };
 
         // Preenchimento translúcido com gradiente vertical rico
-        if fill_gradient {
-            let grad = LinearGradient::new(0.0, y_off, 0.0, y_off + h);
-            grad.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.40);
-            grad.add_color_stop_rgba(0.55, color.r, color.g, color.b, 0.16);
-            grad.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.02);
+        let grad = LinearGradient::new(0.0, y_off, 0.0, y_off + h);
+        grad.add_color_stop_rgba(0.0, color.r, color.g, color.b, 0.40);
+        grad.add_color_stop_rgba(0.55, color.r, color.g, color.b, 0.16);
+        grad.add_color_stop_rgba(1.0, color.r, color.g, color.b, 0.02);
 
-            cr.move_to(first_x, y_off + h);
-            cr.line_to(first_x, first_y);
-            if n == 1 {
-                cr.line_to(last_x, last_y);
-            } else {
-                Self::trace_smooth_segments(cr, data, x_off, y_off, w, h, max_val);
-            }
-            cr.line_to(last_x, y_off + h);
-            cr.close_path();
+        cr.move_to(first_x, y_max);
+        cr.line_to(first_x, first_y);
+        if n == 1 {
+            cr.line_to(last_x, last_y);
+        } else {
+            trace_smooth_segments(cr, data, step, x_off, y_min, y_max, max_val);
+        }
+        cr.line_to(last_x, y_max);
+        cr.close_path();
 
-            if cr.set_source(&grad).is_ok() {
-                let _ = cr.fill();
-            }
+        if cr.set_source(&grad).is_ok() {
+            let _ = cr.fill();
         }
 
-        // Glow / halo suave sob a curva principal
+        // Glow / halo suave sob a curva principal (reaproveita o path com stroke_preserve)
         cr.set_source_rgba(color.r, color.g, color.b, 0.16);
         cr.set_line_width(4.5);
         cr.set_line_cap(LineCap::Round);
@@ -503,22 +400,13 @@ impl RealtimeGraph {
         if n == 1 {
             cr.line_to(last_x, last_y);
         } else {
-            Self::trace_smooth_segments(cr, data, x_off, y_off, w, h, max_val);
+            trace_smooth_segments(cr, data, step, x_off, y_min, y_max, max_val);
         }
-        let _ = cr.stroke();
+        let _ = cr.stroke_preserve();
 
         // Linha principal nítida da curva
         cr.set_source_rgb(color.r, color.g, color.b);
         cr.set_line_width(2.0);
-        cr.set_line_cap(LineCap::Round);
-        cr.set_line_join(LineJoin::Round);
-
-        cr.move_to(first_x, first_y);
-        if n == 1 {
-            cr.line_to(last_x, last_y);
-        } else {
-            Self::trace_smooth_segments(cr, data, x_off, y_off, w, h, max_val);
-        }
         let _ = cr.stroke();
 
         // Destaque sutil (halo + ponto) no último ponto da curva
@@ -529,15 +417,5 @@ impl RealtimeGraph {
         cr.set_source_rgb(color.r, color.g, color.b);
         cr.arc(last_x, last_y, 2.5, 0.0, std::f64::consts::TAU);
         let _ = cr.fill();
-    }
-
-    fn draw_rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-        let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-        cr.new_sub_path();
-        cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-        cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-        cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-        cr.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
-        cr.close_path();
     }
 }

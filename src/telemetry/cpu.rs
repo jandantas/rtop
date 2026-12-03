@@ -2,7 +2,6 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 use crate::models::CpuData;
 use crate::telemetry::{push_history, read_file_into};
 
@@ -28,11 +27,16 @@ impl CoreStat {
     }
 }
 
+struct CpuFreqPaths {
+    online: PathBuf,
+    scaling_cur: PathBuf,
+    cpuinfo_cur: PathBuf,
+}
+
 pub struct CpuCollector {
     prev_total_stat: CoreStat,
     prev_core_stats: Vec<CoreStat>,
     cur_core_stats: Vec<CoreStat>,
-    prev_time: Instant,
     model_name: String,
     physical_cores: u32,
     logical_cores: u32,
@@ -47,19 +51,34 @@ pub struct CpuCollector {
     stat_buf: String,
     scratch_buf: String,
     temp_sensor_path: Option<PathBuf>,
+    freq_paths: Vec<CpuFreqPaths>,
+    has_sysfs_cpufreq: bool,
 }
 
 impl CpuCollector {
     pub fn new() -> Self {
-        let (model, phys, log, sockets, base_freq, virt) = Self::read_static_cpuinfo();
-        let (l1, l2, l3) = Self::read_cpu_caches();
+        let cpu_dirs = Self::discover_cpu_dirs();
+        let (model, phys, log, sockets, base_freq, virt) = Self::read_static_cpuinfo(&cpu_dirs);
+        let (l1, l2, l3) = Self::read_cpu_caches(&cpu_dirs);
         let temp_sensor_path = Self::discover_cpu_temperature_path();
+        let has_sysfs_cpufreq = cpu_dirs.iter().any(|d| d.join("cpufreq").exists());
+        let freq_paths = if has_sysfs_cpufreq {
+            cpu_dirs
+                .into_iter()
+                .map(|d| CpuFreqPaths {
+                    online: d.join("online"),
+                    scaling_cur: d.join("cpufreq/scaling_cur_freq"),
+                    cpuinfo_cur: d.join("cpufreq/cpuinfo_cur_freq"),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut collector = Self {
             prev_total_stat: CoreStat::default(),
             prev_core_stats: Vec::with_capacity(log as usize),
             cur_core_stats: Vec::with_capacity(log as usize),
-            prev_time: Instant::now(),
             model_name: model,
             physical_cores: phys,
             logical_cores: log,
@@ -74,6 +93,8 @@ impl CpuCollector {
             stat_buf: String::with_capacity(4096),
             scratch_buf: String::with_capacity(512),
             temp_sensor_path,
+            freq_paths,
+            has_sysfs_cpufreq,
         };
 
         // Coleta inicial para ter o primeiro snapshot
@@ -84,10 +105,6 @@ impl CpuCollector {
     }
 
     pub fn collect(&mut self, total_processes: u32, total_threads: u32) -> CpuData {
-        let now = Instant::now();
-        let _dt = now.duration_since(self.prev_time).as_secs_f64().max(0.001);
-        self.prev_time = now;
-
         let cur_total = self.read_proc_stat();
 
         // Cálculo de uso global
@@ -106,7 +123,6 @@ impl CpuCollector {
 
         // Uso por núcleo
         let num_cores = self.cur_core_stats.len();
-        let mut core_usages = Vec::with_capacity(num_cores);
         if self.core_histories.len() != num_cores {
             self.core_histories = vec![vec![0.0; 60]; num_cores];
         }
@@ -125,7 +141,6 @@ impl CpuCollector {
             } else {
                 0.0
             };
-            core_usages.push(usage);
 
             if let Some(ch) = self.core_histories.get_mut(i) {
                 push_history(ch, usage);
@@ -141,7 +156,6 @@ impl CpuCollector {
         CpuData {
             model_name: self.model_name.clone(),
             overall_usage,
-            core_usages,
             current_freq_ghz: current_freq,
             base_freq_ghz: self.base_freq_ghz,
             total_processes,
@@ -232,36 +246,19 @@ impl CpuCollector {
         dirs.into_iter().map(|(_, path)| path).collect()
     }
 
-    fn is_cpu_online_static(cpu_dir: &Path) -> bool {
-        match fs::read_to_string(cpu_dir.join("online")) {
-            Ok(s) => s.trim() != "0",
-            Err(_) => true,
-        }
-    }
-
-    fn is_cpu_online(&mut self, cpu_dir: &Path) -> bool {
-        if read_file_into(cpu_dir.join("online"), &mut self.scratch_buf) {
-            self.scratch_buf.trim() != "0"
+    fn is_online_file(online_path: &Path, buf: &mut String) -> bool {
+        if read_file_into(online_path, buf) {
+            buf.trim() != "0"
         } else {
             true
         }
     }
 
-    fn read_positive_f64(&mut self, path: &Path) -> Option<f64> {
-        if !read_file_into(path, &mut self.scratch_buf) {
+    fn read_positive_f64_into(path: &Path, buf: &mut String) -> Option<f64> {
+        if !read_file_into(path, buf) {
             return None;
         }
-        let val = self.scratch_buf.trim().parse::<f64>().ok()?;
-        if val.is_finite() && val > 0.0 {
-            Some(val)
-        } else {
-            None
-        }
-    }
-
-    fn read_positive_f64_static(path: &Path) -> Option<f64> {
-        let content = fs::read_to_string(path).ok()?;
-        let val = content.trim().parse::<f64>().ok()?;
+        let val = buf.trim().parse::<f64>().ok()?;
         if val.is_finite() && val > 0.0 {
             Some(val)
         } else {
@@ -293,12 +290,14 @@ impl CpuCollector {
     }
 
     fn detect_base_freq_ghz(cpu_dirs: &[PathBuf], model_name: &str) -> f64 {
+        let mut buf = String::with_capacity(32);
+
         // 1. Tenta cpufreq/base_frequency (em kHz) do primeiro núcleo online que o expuser
         for cpu_dir in cpu_dirs {
-            if !Self::is_cpu_online_static(cpu_dir) {
+            if !Self::is_online_file(&cpu_dir.join("online"), &mut buf) {
                 continue;
             }
-            if let Some(khz) = Self::read_positive_f64_static(&cpu_dir.join("cpufreq/base_frequency")) {
+            if let Some(khz) = Self::read_positive_f64_into(&cpu_dir.join("cpufreq/base_frequency"), &mut buf) {
                 return khz / 1_000_000.0;
             }
         }
@@ -311,11 +310,11 @@ impl CpuCollector {
         // 3. Fallback: maior cpuinfo_max_freq ou scaling_max_freq encontrado nos núcleos online
         let mut max_khz = 0.0f64;
         for cpu_dir in cpu_dirs {
-            if !Self::is_cpu_online_static(cpu_dir) {
+            if !Self::is_online_file(&cpu_dir.join("online"), &mut buf) {
                 continue;
             }
-            let khz = Self::read_positive_f64_static(&cpu_dir.join("cpufreq/cpuinfo_max_freq"))
-                .or_else(|| Self::read_positive_f64_static(&cpu_dir.join("cpufreq/scaling_max_freq")));
+            let khz = Self::read_positive_f64_into(&cpu_dir.join("cpufreq/cpuinfo_max_freq"), &mut buf)
+                .or_else(|| Self::read_positive_f64_into(&cpu_dir.join("cpufreq/scaling_max_freq"), &mut buf));
             if let Some(v) = khz {
                 if v > max_khz {
                     max_khz = v;
@@ -330,7 +329,7 @@ impl CpuCollector {
         }
     }
 
-    fn read_static_cpuinfo() -> (String, u32, u32, u32, f64, bool) {
+    fn read_static_cpuinfo(cpu_dirs: &[PathBuf]) -> (String, u32, u32, u32, f64, bool) {
         let mut model_name: Option<String> = None;
         let mut model_fallback: Option<String> = None;
         let mut hardware_fallback: Option<String> = None;
@@ -401,13 +400,13 @@ impl CpuCollector {
             }
         }
 
-        let cpu_dirs = Self::discover_cpu_dirs();
         let mut sysfs_packages: HashSet<u32> = HashSet::new();
         let mut sysfs_cores: HashSet<(u32, u32)> = HashSet::new();
         let mut online_cpus = 0u32;
+        let mut online_buf = String::with_capacity(16);
 
-        for cpu_dir in &cpu_dirs {
-            if !Self::is_cpu_online_static(cpu_dir) {
+        for cpu_dir in cpu_dirs {
+            if !Self::is_online_file(&cpu_dir.join("online"), &mut online_buf) {
                 continue;
             }
             online_cpus += 1;
@@ -457,13 +456,12 @@ impl CpuCollector {
             .or(uarch_fallback)
             .unwrap_or_else(|| "Processor".to_string());
 
-        let base_ghz = Self::detect_base_freq_ghz(&cpu_dirs, &model);
+        let base_ghz = Self::detect_base_freq_ghz(cpu_dirs, &model);
 
         (model, physical_cores, logical_cores, sockets, base_ghz, virt)
     }
 
-    fn read_cpu_caches() -> (String, String, String) {
-        let cpu_dirs = Self::discover_cpu_dirs();
+    fn read_cpu_caches(cpu_dirs: &[PathBuf]) -> (String, String, String) {
         if cpu_dirs.is_empty() {
             return ("N/A".to_string(), "N/A".to_string(), "N/A".to_string());
         }
@@ -472,9 +470,10 @@ impl CpuCollector {
         let mut l1_bytes = 0u64;
         let mut l2_bytes = 0u64;
         let mut l3_bytes = 0u64;
+        let mut online_buf = String::with_capacity(16);
 
         for cpu_dir in cpu_dirs {
-            if !Self::is_cpu_online_static(&cpu_dir) {
+            if !Self::is_online_file(&cpu_dir.join("online"), &mut online_buf) {
                 continue;
             }
 
@@ -567,24 +566,17 @@ impl CpuCollector {
     }
 
     fn read_current_freq(&mut self) -> f64 {
-        if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        if self.has_sysfs_cpufreq {
             let mut sum_khz = 0.0f64;
             let mut count = 0u32;
 
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                if Self::parse_cpu_dir_index(&fname.to_string_lossy()).is_none() {
+            for paths in &self.freq_paths {
+                if !Self::is_online_file(&paths.online, &mut self.scratch_buf) {
                     continue;
                 }
 
-                let cpu_dir = entry.path();
-                if !self.is_cpu_online(&cpu_dir) {
-                    continue;
-                }
-
-                let freq_khz = self
-                    .read_positive_f64(&cpu_dir.join("cpufreq/scaling_cur_freq"))
-                    .or_else(|| self.read_positive_f64(&cpu_dir.join("cpufreq/cpuinfo_cur_freq")));
+                let freq_khz = Self::read_positive_f64_into(&paths.scaling_cur, &mut self.scratch_buf)
+                    .or_else(|| Self::read_positive_f64_into(&paths.cpuinfo_cur, &mut self.scratch_buf));
 
                 if let Some(khz) = freq_khz {
                     sum_khz += khz;
@@ -832,7 +824,7 @@ mod tests {
         assert!(data.overall_usage.is_finite());
         assert!(data.current_freq_ghz.is_finite());
         assert!(data.base_freq_ghz.is_finite());
-        assert_eq!(data.core_usages.len(), collector.logical_cores as usize);
+        assert_eq!(data.core_histories.len(), collector.logical_cores as usize);
         assert_eq!(data.history.len(), 60);
     }
 

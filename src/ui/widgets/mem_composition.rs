@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 use gtk4::cairo::{Context, LinearGradient};
 use gtk4::prelude::*;
@@ -6,10 +6,30 @@ use gtk4::DrawingArea;
 use libadwaita as adw;
 use crate::models::MemoryData;
 use crate::ui::utils::format_bytes;
+use super::cairo_utils::draw_rounded_rect;
+
+#[derive(Clone, Copy)]
+struct MemBreakdown {
+    total: u64,
+    used: u64,
+    cached: u64,
+    buffers: u64,
+}
+
+impl Default for MemBreakdown {
+    fn default() -> Self {
+        Self {
+            total: 1,
+            used: 0,
+            cached: 0,
+            buffers: 0,
+        }
+    }
+}
 
 pub struct MemoryCompositionWidget {
     area: DrawingArea,
-    data: Rc<RefCell<MemoryData>>,
+    data: Rc<Cell<MemBreakdown>>,
 }
 
 impl MemoryCompositionWidget {
@@ -19,12 +39,12 @@ impl MemoryCompositionWidget {
         area.set_hexpand(true);
         area.set_content_height(28);
 
-        let data = Rc::new(RefCell::new(MemoryData::default()));
+        let data = Rc::new(Cell::new(MemBreakdown::default()));
         let data_clone = data.clone();
 
         area.set_draw_func(move |_, cr, w, h| {
             let is_dark = adw::StyleManager::default().is_dark();
-            Self::draw_bar(cr, w as f64, h as f64, &data_clone.borrow(), is_dark);
+            Self::draw_bar(cr, w as f64, h as f64, data_clone.get(), is_dark);
         });
 
         Self { area, data }
@@ -35,7 +55,12 @@ impl MemoryCompositionWidget {
     }
 
     pub fn update(&self, mem: &MemoryData) {
-        *self.data.borrow_mut() = mem.clone();
+        self.data.set(MemBreakdown {
+            total: mem.total_bytes,
+            used: mem.used_bytes,
+            cached: mem.cached_bytes,
+            buffers: mem.buffers_bytes,
+        });
         let tooltip = format!(
             "Em uso: {}\nCache/Buffers: {}\nDisponível: {}\nTotal: {}",
             format_bytes(mem.used_bytes),
@@ -47,17 +72,17 @@ impl MemoryCompositionWidget {
         self.area.queue_draw();
     }
 
-    fn draw_bar(cr: &Context, w: f64, h: f64, mem: &MemoryData, is_dark: bool) {
-        if !w.is_finite() || !h.is_finite() || w < 6.0 || h < 6.0 || mem.total_bytes == 0 {
+    fn draw_bar(cr: &Context, w: f64, h: f64, mem: MemBreakdown, is_dark: bool) {
+        if !w.is_finite() || !h.is_finite() || w < 6.0 || h < 6.0 || mem.total == 0 {
             return;
         }
 
         let radius = 8.0;
-        let total = mem.total_bytes as f64;
+        let total = mem.total as f64;
 
-        let used_ratio = (mem.used_bytes as f64 / total).clamp(0.0, 1.0);
+        let used_ratio = (mem.used as f64 / total).clamp(0.0, 1.0);
         let cache_ratio =
-            (mem.cached_bytes.saturating_add(mem.buffers_bytes) as f64 / total).clamp(0.0, 1.0);
+            (mem.cached.saturating_add(mem.buffers) as f64 / total).clamp(0.0, 1.0);
 
         let used_w = (w * used_ratio).clamp(0.0, w);
         let cache_w = (w * cache_ratio).clamp(0.0, (w - used_w).max(0.0));
@@ -65,7 +90,7 @@ impl MemoryCompositionWidget {
 
         // Clipar todos os segmentos no retângulo arredondado externo
         let _ = cr.save();
-        Self::draw_rounded_rect(cr, 0.0, 0.0, w, h, radius);
+        draw_rounded_rect(cr, 0.0, 0.0, w, h, radius);
         cr.clip();
 
         // 1. Segmento Disponível (fundo)
@@ -134,17 +159,7 @@ impl MemoryCompositionWidget {
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.12);
         }
         cr.set_line_width(1.0);
-        Self::draw_rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, radius);
+        draw_rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, radius);
         let _ = cr.stroke();
-    }
-
-    fn draw_rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-        let r = r.min(w / 2.0).min(h / 2.0);
-        cr.new_sub_path();
-        cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-        cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-        cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-        cr.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
-        cr.close_path();
     }
 }

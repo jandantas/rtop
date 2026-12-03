@@ -16,6 +16,9 @@ pub struct NetworkCollector {
     cur_stats: HashMap<String, NetRawStat>,
     prev_time: Instant,
     histories: HashMap<String, (Vec<f64>, Vec<f64>)>, // (rx, tx)
+    cached_interfaces: Vec<DiscoveredIface>,
+    cached_ips: HashMap<String, (Option<String>, Option<String>)>,
+    tick_count: u64,
     net_dev_buf: String,
     sys_buf: String,
 }
@@ -27,13 +30,25 @@ impl NetworkCollector {
             cur_stats: HashMap::new(),
             prev_time: Instant::now(),
             histories: HashMap::new(),
+            cached_interfaces: Vec::new(),
+            cached_ips: HashMap::new(),
+            tick_count: 0,
             net_dev_buf: String::with_capacity(2048),
             sys_buf: String::with_capacity(128),
         };
+        collector.refresh_interfaces_cache();
         // Amostragem inicial para estabelecer linha de base de contadores
         collector.read_proc_net_dev();
         std::mem::swap(&mut collector.prev_stats, &mut collector.cur_stats);
         collector
+    }
+
+    fn refresh_interfaces_cache(&mut self) {
+        let mut interfaces = self.discover_interfaces();
+        // Ordenação estável: interfaces físicas primeiro, depois por nome alfabético
+        interfaces.sort_by(|a, b| b.is_physical.cmp(&a.is_physical).then_with(|| a.name.cmp(&b.name)));
+        self.cached_interfaces = interfaces;
+        self.cached_ips = Self::read_ip_addresses();
     }
 
     pub fn collect(&mut self) -> Vec<NetworkDevice> {
@@ -42,14 +57,19 @@ impl NetworkCollector {
         self.prev_time = now;
 
         self.read_proc_net_dev();
-        let mut interfaces = self.discover_interfaces();
-        // Ordenação estável: interfaces físicas primeiro, depois por nome alfabético
-        interfaces.sort_by(|a, b| b.is_physical.cmp(&a.is_physical).then_with(|| a.name.cmp(&b.name)));
-        let ip_addrs = Self::read_ip_addresses();
 
-        let mut devices = Vec::with_capacity(interfaces.len());
+        let tracked_mismatch = self
+            .cached_interfaces
+            .iter()
+            .any(|i| !self.cur_stats.contains_key(&i.name));
+        if tracked_mismatch || (self.tick_count > 0 && self.tick_count % 5 == 0) {
+            self.refresh_interfaces_cache();
+        }
+        self.tick_count = self.tick_count.wrapping_add(1);
 
-        for iface in interfaces {
+        let mut devices = Vec::with_capacity(self.cached_interfaces.len());
+
+        for iface in &self.cached_interfaces {
             let mut rx_bps = 0.0;
             let mut tx_bps = 0.0;
 
@@ -71,21 +91,22 @@ impl NetworkCollector {
             push_history(&mut history.0, rx_bps);
             push_history(&mut history.1, tx_bps);
 
-            let (ipv4, ipv6) = ip_addrs
+            let (ipv4, ipv6) = self
+                .cached_ips
                 .get(&iface.name)
                 .cloned()
                 .unwrap_or((None, None));
 
             devices.push(NetworkDevice {
-                name: iface.name,
-                display_name: iface.display_name,
+                name: iface.name.clone(),
+                display_name: iface.display_name.clone(),
                 is_wireless: iface.is_wireless,
                 rx_bytes_per_sec: rx_bps,
                 tx_bytes_per_sec: tx_bps,
                 link_speed_mbps: iface.speed_mbps,
                 ipv4,
                 ipv6,
-                mac: iface.mac,
+                mac: iface.mac.clone(),
                 rx_history: history.0.clone(),
                 tx_history: history.1.clone(),
             });
@@ -107,6 +128,68 @@ impl NetworkCollector {
             .any(|prefix| name.starts_with(prefix))
     }
 
+    fn read_iface_details(&mut self, name: &str, base: &Path) -> DiscoveredIface {
+        let mut p = base.to_path_buf();
+
+        p.push("device");
+        let is_physical = p.exists();
+        p.pop();
+
+        p.push("wireless");
+        let has_wireless = p.exists();
+        p.pop();
+        let is_wireless = has_wireless || {
+            p.push("phy80211");
+            let ok = p.exists();
+            p.pop();
+            ok
+        };
+
+        p.push("address");
+        let mac = if read_file_into(&p, &mut self.sys_buf) {
+            let s = self.sys_buf.trim();
+            if !s.is_empty() && s != "00:00:00:00:00:00" {
+                Some(s.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        p.pop();
+
+        p.push("speed");
+        let speed_mbps = if read_file_into(&p, &mut self.sys_buf) {
+            self.sys_buf
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&sp| sp > 0 && sp < 1_000_000)
+        } else {
+            None
+        };
+        p.pop();
+
+        let display_name = if is_wireless {
+            format!("Wi-Fi ({})", name)
+        } else if name.starts_with("en") || name.starts_with("eth") {
+            format!("Ethernet ({})", name)
+        } else if name.starts_with("tun") || name.starts_with("wg") || name.starts_with("tap") {
+            format!("VPN ({})", name)
+        } else {
+            format!("Adapter ({})", name)
+        };
+
+        DiscoveredIface {
+            name: name.to_string(),
+            display_name,
+            is_physical,
+            is_wireless,
+            mac,
+            speed_mbps,
+        }
+    }
+
     fn discover_interfaces(&mut self) -> Vec<DiscoveredIface> {
         let mut list = Vec::new();
         let net_path = Path::new("/sys/class/net");
@@ -114,7 +197,7 @@ impl NetworkCollector {
             return list;
         };
 
-        let mut fallback_list = Vec::new();
+        let mut fallback_candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
 
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
@@ -123,6 +206,11 @@ impl NetworkCollector {
             }
 
             let mut p = entry.path();
+            if Self::is_virtual_container_iface(&name) {
+                fallback_candidates.push((name, p));
+                continue;
+            }
+
             p.push("operstate");
             let is_down = if read_file_into(&p, &mut self.sys_buf) {
                 self.sys_buf.trim() == "down"
@@ -135,78 +223,22 @@ impl NetworkCollector {
             let is_physical = p.exists();
             p.pop();
 
-            p.push("wireless");
-            let has_wireless = p.exists();
-            p.pop();
-            let is_wireless = has_wireless || {
-                p.push("phy80211");
-                let ok = p.exists();
-                p.pop();
-                ok
-            };
-
-            p.push("address");
-            let mac = if read_file_into(&p, &mut self.sys_buf) {
-                let s = self.sys_buf.trim();
-                if !s.is_empty() && s != "00:00:00:00:00:00" {
-                    Some(s.to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            p.pop();
-
-            p.push("speed");
-            let speed_mbps = if read_file_into(&p, &mut self.sys_buf) {
-                self.sys_buf
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&sp| sp > 0 && sp < 1_000_000)
-            } else {
-                None
-            };
-            p.pop();
-
-            let display_name = if is_wireless {
-                format!("Wi-Fi ({})", name)
-            } else if name.starts_with("en") || name.starts_with("eth") {
-                format!("Ethernet ({})", name)
-            } else if name.starts_with("tun") || name.starts_with("wg") || name.starts_with("tap") {
-                format!("VPN ({})", name)
-            } else {
-                format!("Adapter ({})", name)
-            };
-
-            let iface = DiscoveredIface {
-                name: name.clone(),
-                display_name,
-                is_physical,
-                is_wireless,
-                mac,
-                speed_mbps,
-            };
-
-            fallback_list.push(iface.clone());
-
-            // Exclui interfaces virtuais de containers/VMs da lista principal (mantidas só no fallback)
-            let is_container_virtual = Self::is_virtual_container_iface(&name);
-            // Adaptadores físicos são SEMPRE incluídos (mesmo desconectados / down)
-            // Adaptadores virtuais não-container são incluídos se operstate != "down" ou se forem VPNs
             let is_vpn = name.starts_with("tun") || name.starts_with("wg") || name.starts_with("tap");
-            if !is_container_virtual && (is_physical || !is_down || is_vpn) {
-                list.push(iface);
+            if is_physical || !is_down || is_vpn {
+                list.push(self.read_iface_details(&name, &p));
+            } else {
+                fallback_candidates.push((name, p));
             }
         }
 
-        // Se nenhuma interface foi qualificada, usa o fallback de todas as interfaces não-lo
+        // Se nenhuma interface foi qualificada, usa o fallback apenas nesse caso
         if list.is_empty() {
-            fallback_list
-        } else {
-            list
+            for (name, path) in fallback_candidates {
+                list.push(self.read_iface_details(&name, &path));
+            }
         }
+
+        list
     }
 
     fn read_proc_net_dev(&mut self) {
@@ -220,7 +252,11 @@ impl NetworkCollector {
             let Some(iface_name) = parts.next() else { continue };
             let Some(stats_str) = parts.next() else { continue };
 
-            let name = iface_name.trim().to_string();
+            let trimmed = iface_name.trim();
+            if trimmed == "lo" {
+                continue;
+            }
+            let name = trimmed.to_string();
             let mut nums = stats_str
                 .split_whitespace()
                 .filter_map(|s| s.parse::<u64>().ok());

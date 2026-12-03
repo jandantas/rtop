@@ -6,10 +6,8 @@ use crate::ui::utils::format_bytes;
 use crate::ui::widgets::{ColorRgb, MemoryCompositionWidget, RealtimeGraph};
 use super::{add_metric_card, sanitize_percent};
 
-#[allow(dead_code)]
 pub struct MemoryView {
     container: Box,
-    title_label: Label,
     used_total_label: Label,
     percent_label: Label,
     main_graph: RealtimeGraph,
@@ -120,7 +118,6 @@ impl MemoryView {
 
         Self {
             container,
-            title_label,
             used_total_label,
             percent_label,
             main_graph,

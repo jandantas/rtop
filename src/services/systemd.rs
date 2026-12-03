@@ -79,7 +79,6 @@ impl SystemdService {
                     load_state,
                     active_state,
                     sub_state,
-                    main_pid: 0,
                 });
             }
         }
@@ -135,7 +134,6 @@ impl SystemdService {
                 load_state: load_state.to_string(),
                 active_state: active_state.to_string(),
                 sub_state: sub_state.to_string(),
-                main_pid: 0,
             });
         }
 
@@ -188,11 +186,7 @@ mod tests {
 
     #[test]
     fn test_list_services_async() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let res = rt.block_on(SystemdService::list_services());
+        let res = glib::MainContext::new().block_on(SystemdService::list_services());
         assert!(res.is_ok(), "list_services should succeed or fallback gracefully");
         let list = res.unwrap();
         assert!(!list.is_empty(), "Services list should not be empty");

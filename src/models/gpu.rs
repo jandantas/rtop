@@ -12,8 +12,6 @@ pub struct GpuDevice {
     pub mem_clock_mhz: Option<u32>,
     pub usage_history: Vec<f64>,
     pub vram_history: Vec<f64>,
-    pub temp_history: Vec<f64>,
-    pub power_history: Vec<f64>,
 }
 
 impl Default for GpuDevice {
@@ -31,8 +29,6 @@ impl Default for GpuDevice {
             mem_clock_mhz: None,
             usage_history: vec![0.0; 60],
             vram_history: vec![0.0; 60],
-            temp_history: vec![0.0; 60],
-            power_history: vec![0.0; 60],
         }
     }
 }

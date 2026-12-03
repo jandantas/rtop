@@ -8,9 +8,12 @@ pub use performance::PerformancePage;
 pub use services::ServicesPage;
 pub use settings::SettingsPage;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use gtk4::prelude::*;
-use gtk4::{Box, Button, Grid, Image, Label, Orientation};
+use gtk4::{Box, Button, Grid, Image, Label, Orientation, SignalListItemFactory};
 
 static CPU_LOGICAL_CORES_GEN: AtomicU64 = AtomicU64::new(0);
 static CPU_LOGICAL_CORES_VAL: AtomicBool = AtomicBool::new(false);
@@ -127,4 +130,51 @@ pub(crate) fn add_static_metric_card(
     card.append(&t);
     card.append(&v);
     grid.attach(&card, col, row, 1, 1);
+}
+
+pub(crate) fn attach_row_updater<T, F>(factory: &SignalListItemFactory, apply: F)
+where
+    T: IsA<glib::Object> + Clone + 'static,
+    F: Fn(&gtk4::ListItem, &T) + Clone + 'static,
+{
+    let handlers: Rc<RefCell<HashMap<usize, (T, glib::SignalHandlerId)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+
+    let h_bind = handlers.clone();
+    factory.connect_bind(move |_, list_item| {
+        let Some(item) = list_item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(row) = item.item().and_downcast::<T>() else {
+            return;
+        };
+        apply(item, &row);
+
+        let key = item.as_ptr() as usize;
+        if let Some((old_row, old_id)) = h_bind.borrow_mut().remove(&key) {
+            old_row.disconnect(old_id);
+        }
+
+        let item_weak = item.downgrade();
+        let apply_cb = apply.clone();
+        let id = row.connect_local("updated", false, move |args| {
+            if let (Some(it), Some(val)) = (item_weak.upgrade(), args.first()) {
+                if let Ok(r) = val.get::<T>() {
+                    apply_cb(&it, &r);
+                }
+            }
+            None
+        });
+        h_bind.borrow_mut().insert(key, (row, id));
+    });
+
+    factory.connect_unbind(move |_, list_item| {
+        let Some(item) = list_item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let key = item.as_ptr() as usize;
+        if let Some((old_row, old_id)) = handlers.borrow_mut().remove(&key) {
+            old_row.disconnect(old_id);
+        }
+    });
 }

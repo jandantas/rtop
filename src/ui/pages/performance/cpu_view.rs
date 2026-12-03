@@ -11,7 +11,6 @@ use crate::ui::utils::format_uptime;
 use crate::ui::widgets::{ColorRgb, RealtimeGraph, Sparkline};
 use super::{add_metric_card, sanitize_percent};
 
-#[allow(dead_code)]
 pub struct CpuView {
     container: Box,
     title_label: Label,
@@ -281,13 +280,13 @@ impl CpuView {
         self.main_graph.update_series(&cpu.history, None);
 
         // Atualizar ou criar sparklines dos núcleos
-        if self.core_sparklines.len() != cpu.core_usages.len() {
+        if self.core_sparklines.len() != cpu.core_histories.len() {
             self.core_sparklines.clear();
             while let Some(child) = self.core_flowbox.first_child() {
                 self.core_flowbox.remove(&child);
             }
 
-            for i in 0..cpu.core_usages.len() {
+            for i in 0..cpu.core_histories.len() {
                 let cell = Box::new(Orientation::Vertical, 4);
                 cell.add_css_class("metric-card");
                 cell.set_margin_start(4);

@@ -33,8 +33,12 @@ pub(crate) fn read_bytes_into(path: impl AsRef<Path>, buf: &mut Vec<u8>) -> bool
 /// Appends a sample to a fixed-capacity history vector, shifting older entries left.
 pub(crate) fn push_history(history: &mut Vec<f64>, value: f64) {
     let safe = if value.is_finite() { value } else { 0.0 };
-    if !history.is_empty() {
-        history.remove(0);
+    if history.is_empty() {
+        history.push(safe);
+    } else {
+        history.rotate_left(1);
+        if let Some(last) = history.last_mut() {
+            *last = safe;
+        }
     }
-    history.push(safe);
 }

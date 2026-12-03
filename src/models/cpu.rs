@@ -2,7 +2,6 @@
 pub struct CpuData {
     pub model_name: String,
     pub overall_usage: f64,
-    pub core_usages: Vec<f64>,
     pub current_freq_ghz: f64,
     pub base_freq_ghz: f64,
     pub total_processes: u32,
@@ -26,7 +25,6 @@ impl Default for CpuData {
         Self {
             model_name: "Generic Processor".to_string(),
             overall_usage: 0.0,
-            core_usages: Vec::new(),
             current_freq_ghz: 0.0,
             base_freq_ghz: 0.0,
             total_processes: 0,

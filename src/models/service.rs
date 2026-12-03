@@ -5,7 +5,6 @@ pub struct ServiceUnit {
     pub load_state: String,
     pub active_state: String,
     pub sub_state: String,
-    pub main_pid: u32,
 }
 
 impl Default for ServiceUnit {
@@ -16,7 +15,6 @@ impl Default for ServiceUnit {
             load_state: "loaded".to_string(),
             active_state: "inactive".to_string(),
             sub_state: "dead".to_string(),
-            main_pid: 0,
         }
     }
 }

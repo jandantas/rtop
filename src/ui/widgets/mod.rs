@@ -1,3 +1,4 @@
+pub(crate) mod cairo_utils;
 pub mod graph;
 pub mod mem_composition;
 pub mod sparkline;

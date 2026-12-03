@@ -39,23 +39,16 @@ pub fn show_service_details(parent: &Window, s: &ServiceUnit) {
     header_row.append(&state_badge);
     container.append(&header_row);
 
-    // 2. Cartões de métricas principais (.metric-card 2×2)
+    // 2. Cartões de métricas principais (.metric-card 3×1)
     let metrics_grid = Grid::new();
     metrics_grid.set_column_spacing(10);
     metrics_grid.set_row_spacing(10);
     metrics_grid.set_column_homogeneous(true);
     metrics_grid.set_hexpand(true);
 
-    let pid_str = if s.main_pid > 0 {
-        s.main_pid.to_string()
-    } else {
-        "N/A".to_string()
-    };
-
     add_static_metric_card(&metrics_grid, 0, 0, "Estado Ativo", &s.active_state);
     add_static_metric_card(&metrics_grid, 1, 0, "Sub-estado", &s.sub_state);
-    add_static_metric_card(&metrics_grid, 0, 1, "Estado de Carga", &s.load_state);
-    add_static_metric_card(&metrics_grid, 1, 1, "PID Principal", &pid_str);
+    add_static_metric_card(&metrics_grid, 2, 0, "Estado de Carga", &s.load_state);
     container.append(&metrics_grid);
 
     // 3. Descrição da Unidade em cartão

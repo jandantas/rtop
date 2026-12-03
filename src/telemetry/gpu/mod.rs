@@ -10,7 +10,7 @@ use nvidia::NvidiaCollector;
 pub struct GpuCollector {
     nvidia: Option<NvidiaCollector>,
     drm: DrmCollector,
-    histories: HashMap<String, (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)>, // (usage, vram, temp, power)
+    histories: HashMap<String, (Vec<f64>, Vec<f64>)>, // (usage, vram)
 }
 
 impl GpuCollector {
@@ -52,17 +52,15 @@ impl GpuCollector {
                 power_w: None,
                 core_clock_mhz: None,
                 mem_clock_mhz: None,
-                usage_history: vec![0.0; 60],
-                vram_history: vec![0.0; 60],
-                temp_history: vec![0.0; 60],
-                power_history: vec![0.0; 60],
+                usage_history: Vec::new(),
+                vram_history: Vec::new(),
             });
         }
 
         // Atualiza históricos para cada GPU de forma segura contra pânico
         for gpu in devices.iter_mut() {
             let hist = self.histories.entry(gpu.id.clone()).or_insert_with(|| {
-                (vec![0.0; 60], vec![0.0; 60], vec![0.0; 60], vec![0.0; 60])
+                (vec![0.0; 60], vec![0.0; 60])
             });
 
             push_history(&mut hist.0, gpu.usage_percent);
@@ -74,13 +72,9 @@ impl GpuCollector {
                 0.0
             };
             push_history(&mut hist.1, vram_pct);
-            push_history(&mut hist.2, gpu.temp_c.unwrap_or(0.0));
-            push_history(&mut hist.3, gpu.power_w.unwrap_or(0.0));
 
             gpu.usage_history = hist.0.clone();
             gpu.vram_history = hist.1.clone();
-            gpu.temp_history = hist.2.clone();
-            gpu.power_history = hist.3.clone();
         }
 
         self.histories

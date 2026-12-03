@@ -14,10 +14,8 @@ pub use network::NetworkDevice;
 pub use process::ProcessInfo;
 pub use service::ServiceUnit;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SystemSnapshot {
-    pub timestamp: std::time::Instant,
     pub cpu: CpuData,
     pub memory: MemoryData,
     pub disks: Vec<DiskDevice>,
@@ -29,7 +27,6 @@ pub struct SystemSnapshot {
 impl Default for SystemSnapshot {
     fn default() -> Self {
         Self {
-            timestamp: std::time::Instant::now(),
             cpu: CpuData::default(),
             memory: MemoryData::default(),
             disks: Vec::new(),

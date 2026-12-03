@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use gtk4::prelude::*;
 use gtk4::{Box, Grid, Label, Orientation};
 use crate::models::NetworkDevice;
@@ -20,6 +21,8 @@ pub struct NetworkView {
     lbl_ipv6: Label,
     lbl_mac: Label,
     show_bits: bool,
+    rx_bits_buf: RefCell<Vec<f64>>,
+    tx_bits_buf: RefCell<Vec<f64>>,
 }
 
 impl NetworkView {
@@ -107,6 +110,8 @@ impl NetworkView {
             lbl_ipv6,
             lbl_mac,
             show_bits: false,
+            rx_bits_buf: RefCell::new(Vec::with_capacity(60)),
+            tx_bits_buf: RefCell::new(Vec::with_capacity(60)),
         }
     }
 
@@ -145,19 +150,25 @@ impl NetworkView {
         );
 
         // Gráfico: Série 1 = RX, Série 2 = TX
-        let multiplier = if self.show_bits { 8.0 } else { 1.0 };
-        let rx_scaled: Vec<f64> = net
-            .rx_history
-            .iter()
-            .map(|&v| if v.is_finite() { (v * multiplier).max(0.0) } else { 0.0 })
-            .collect();
-        let tx_scaled: Vec<f64> = net
-            .tx_history
-            .iter()
-            .map(|&v| if v.is_finite() { (v * multiplier).max(0.0) } else { 0.0 })
-            .collect();
-
-        self.rate_graph.update_series(&rx_scaled, Some(&tx_scaled));
+        if self.show_bits {
+            let mut rx_buf = self.rx_bits_buf.borrow_mut();
+            rx_buf.clear();
+            rx_buf.extend(
+                net.rx_history
+                    .iter()
+                    .map(|&v| if v.is_finite() { (v * 8.0).max(0.0) } else { 0.0 }),
+            );
+            let mut tx_buf = self.tx_bits_buf.borrow_mut();
+            tx_buf.clear();
+            tx_buf.extend(
+                net.tx_history
+                    .iter()
+                    .map(|&v| if v.is_finite() { (v * 8.0).max(0.0) } else { 0.0 }),
+            );
+            self.rate_graph.update_series(&rx_buf, Some(&tx_buf));
+        } else {
+            self.rate_graph.update_series(&net.rx_history, Some(&net.tx_history));
+        }
 
         set_label_if_changed(&self.lbl_receive, &format_fn(net.rx_bytes_per_sec));
         set_label_if_changed(&self.lbl_send, &format_fn(net.tx_bytes_per_sec));

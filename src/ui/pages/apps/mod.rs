@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use gtk4::prelude::*;
 use gtk4::{
-    Box, Button, ColumnView, ColumnViewColumn, CustomFilter, CustomSorter, FilterListModel, Image,
+    Box, ColumnView, ColumnViewColumn, CustomFilter, CustomSorter, FilterListModel, Image,
     Label, Orientation, ScrolledWindow, SearchEntry, Separator, SignalListItemFactory,
     SingleSelection, SortListModel,
 };
@@ -16,23 +16,16 @@ use glib::Object;
 
 use crate::models::ProcessInfo;
 use crate::telemetry::process::ProcessCollector;
-use crate::ui::pages::{create_icon_button, set_label_if_changed};
+use crate::ui::pages::{attach_row_updater, create_icon_button, set_label_if_changed};
 use crate::ui::utils::{format_bytes, format_rate_bytes};
 use details_dialog::show_process_details;
 
 mod imp {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     #[derive(Default)]
     pub struct ProcessRowObject {
-        pub pid: Cell<u32>,
-        pub name: RefCell<String>,
-        pub cpu_percent: Cell<f64>,
-        pub memory_rss: Cell<u64>,
-        pub disk_rate: Cell<f64>,
-        pub user: RefCell<String>,
-        pub is_app: Cell<bool>,
         pub info: RefCell<ProcessInfo>,
     }
 
@@ -58,74 +51,75 @@ glib::wrapper! {
 impl ProcessRowObject {
     pub fn new(info: ProcessInfo) -> Self {
         let obj: Self = Object::builder().build();
-        obj.imp().pid.set(info.pid);
-        *obj.imp().name.borrow_mut() = info.name.clone();
-        obj.imp().cpu_percent.set(info.cpu_percent);
-        obj.imp().memory_rss.set(info.memory_rss_bytes);
-        obj.imp().disk_rate.set(info.disk_read_bytes_per_sec + info.disk_write_bytes_per_sec);
-        *obj.imp().user.borrow_mut() = info.user.clone();
-        obj.imp().is_app.set(info.is_app);
         *obj.imp().info.borrow_mut() = info;
         obj
     }
 
     /// Atualiza o item in-place e retorna `(sort_changed, filter_changed)`.
-    pub fn update(&self, info: ProcessInfo) -> (bool, bool) {
-        let imp = self.imp();
-        let new_disk = info.disk_read_bytes_per_sec + info.disk_write_bytes_per_sec;
+    pub fn update(&self, info: &ProcessInfo) -> (bool, bool) {
+        let (name_changed, app_changed, cpu_changed, mem_changed, any_changed) = {
+            let mut cur = self.imp().info.borrow_mut();
+            let old_disk = cur.disk_read_bytes_per_sec + cur.disk_write_bytes_per_sec;
+            let new_disk = info.disk_read_bytes_per_sec + info.disk_write_bytes_per_sec;
 
-        let name_changed = *imp.name.borrow() != info.name;
-        let user_changed = *imp.user.borrow() != info.user;
-        let app_changed = imp.is_app.get() != info.is_app;
-        let cpu_changed = (imp.cpu_percent.get() - info.cpu_percent).abs() > 0.01;
-        let mem_changed = imp.memory_rss.get() != info.memory_rss_bytes;
-        let disk_changed = (imp.disk_rate.get() - new_disk).abs() > 1.0;
+            let name_changed = cur.name != info.name;
+            let user_changed = cur.user != info.user;
+            let app_changed = cur.is_app != info.is_app;
+            let cpu_changed = (cur.cpu_percent - info.cpu_percent).abs() > 0.01;
+            let mem_changed = cur.memory_rss_bytes != info.memory_rss_bytes;
+            let disk_changed = (old_disk - new_disk).abs() > 1.0;
 
-        if name_changed {
-            *imp.name.borrow_mut() = info.name.clone();
-        }
-        if user_changed {
-            *imp.user.borrow_mut() = info.user.clone();
-        }
-        imp.is_app.set(info.is_app);
-        imp.cpu_percent.set(info.cpu_percent);
-        imp.memory_rss.set(info.memory_rss_bytes);
-        imp.disk_rate.set(new_disk);
-        *imp.info.borrow_mut() = info;
+            if name_changed {
+                cur.name.clone_from(&info.name);
+            }
+            if user_changed {
+                cur.user = info.user.clone();
+            }
+            cur.ppid = info.ppid;
+            cur.cmdline = info.cmdline.clone();
+            cur.exe_path = info.exe_path.clone();
+            cur.status = info.status;
+            cur.cpu_percent = info.cpu_percent;
+            cur.memory_rss_bytes = info.memory_rss_bytes;
+            cur.disk_read_bytes_per_sec = info.disk_read_bytes_per_sec;
+            cur.disk_write_bytes_per_sec = info.disk_write_bytes_per_sec;
+            cur.threads = info.threads;
+            cur.is_app = info.is_app;
 
-        if name_changed || user_changed || app_changed || cpu_changed || mem_changed || disk_changed {
+            let any = name_changed || user_changed || app_changed || cpu_changed || mem_changed || disk_changed;
+            (name_changed, app_changed, cpu_changed, mem_changed, any)
+        };
+
+        if any_changed {
             self.emit_by_name::<()>("updated", &[]);
         }
 
         (app_changed || cpu_changed || mem_changed, name_changed)
     }
 
-    pub fn pid(&self) -> u32 {
-        self.imp().pid.get()
+    pub fn with_info<R>(&self, f: impl FnOnce(&ProcessInfo) -> R) -> R {
+        f(&self.imp().info.borrow())
     }
 
-    pub fn name(&self) -> String {
-        self.imp().name.borrow().clone()
+    pub fn pid(&self) -> u32 {
+        self.imp().info.borrow().pid
     }
 
     pub fn cpu_percent(&self) -> f64 {
-        self.imp().cpu_percent.get()
+        self.imp().info.borrow().cpu_percent
     }
 
     pub fn memory_rss(&self) -> u64 {
-        self.imp().memory_rss.get()
+        self.imp().info.borrow().memory_rss_bytes
     }
 
     pub fn disk_rate(&self) -> f64 {
-        self.imp().disk_rate.get()
-    }
-
-    pub fn user(&self) -> String {
-        self.imp().user.borrow().clone()
+        let info = self.imp().info.borrow();
+        info.disk_read_bytes_per_sec + info.disk_write_bytes_per_sec
     }
 
     pub fn is_app(&self) -> bool {
-        self.imp().is_app.get()
+        self.imp().info.borrow().is_app
     }
 
     pub fn info(&self) -> ProcessInfo {
@@ -133,7 +127,6 @@ impl ProcessRowObject {
     }
 }
 
-#[allow(dead_code)]
 pub struct AppsPage {
     container: Box,
     search_entry: SearchEntry,
@@ -145,55 +138,6 @@ pub struct AppsPage {
     selection_model: SingleSelection,
     scrolled: ScrolledWindow,
     selected_proc: Rc<RefCell<Option<ProcessInfo>>>,
-    btn_terminate: Button,
-    btn_kill: Button,
-    btn_details: Button,
-}
-
-fn attach_row_updater<F>(factory: &SignalListItemFactory, apply: F)
-where
-    F: Fn(&gtk4::ListItem, &ProcessRowObject) + Clone + 'static,
-{
-    let handlers: Rc<RefCell<HashMap<usize, (ProcessRowObject, glib::SignalHandlerId)>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-
-    let h_bind = handlers.clone();
-    factory.connect_bind(move |_, list_item| {
-        let Some(item) = list_item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let Some(row) = item.item().and_downcast::<ProcessRowObject>() else {
-            return;
-        };
-        apply(item, &row);
-
-        let key = item.as_ptr() as usize;
-        if let Some((old_row, old_id)) = h_bind.borrow_mut().remove(&key) {
-            old_row.disconnect(old_id);
-        }
-
-        let item_weak = item.downgrade();
-        let apply_cb = apply.clone();
-        let id = row.connect_local("updated", false, move |args| {
-            if let (Some(it), Some(val)) = (item_weak.upgrade(), args.first()) {
-                if let Ok(r) = val.get::<ProcessRowObject>() {
-                    apply_cb(&it, &r);
-                }
-            }
-            None
-        });
-        h_bind.borrow_mut().insert(key, (row, id));
-    });
-
-    factory.connect_unbind(move |_, list_item| {
-        let Some(item) = list_item.downcast_ref::<gtk4::ListItem>() else {
-            return;
-        };
-        let key = item.as_ptr() as usize;
-        if let Some((old_row, old_id)) = handlers.borrow_mut().remove(&key) {
-            old_row.disconnect(old_id);
-        }
-    });
 }
 
 impl AppsPage {
@@ -236,23 +180,31 @@ impl AppsPage {
         // 2. Modelo de Dados para Tabela
         let list_store = gio::ListStore::new::<ProcessRowObject>();
 
-        // Filtro de Busca
-        let filter_search = search_entry.clone();
+        // Filtro de Busca (pré-computa query em minúsculas uma vez por alteração)
+        let query_lower = Rc::new(RefCell::new(String::new()));
+        let query_filter = query_lower.clone();
         let custom_filter = CustomFilter::new(move |obj| {
             let Some(row) = obj.downcast_ref::<ProcessRowObject>() else {
                 return false;
             };
-            let query = filter_search.text().to_lowercase();
-            if query.is_empty() {
+            let q = query_filter.borrow();
+            if q.is_empty() {
                 return true;
             }
-            let name = row.name().to_lowercase();
-            let pid = row.pid().to_string();
-            name.contains(&query) || pid.contains(&query)
+            row.with_info(|info| {
+                let matches_name = info.name.to_lowercase().contains(q.as_str());
+                if matches_name {
+                    return true;
+                }
+                let pid = info.pid.to_string();
+                pid.contains(q.as_str())
+            })
         });
 
         let filter_clone = custom_filter.clone();
-        search_entry.connect_search_changed(move |_| {
+        let query_cb = query_lower;
+        search_entry.connect_search_changed(move |entry| {
+            *query_cb.borrow_mut() = entry.text().to_lowercase();
             filter_clone.changed(gtk4::FilterChange::Different);
         });
 
@@ -321,7 +273,7 @@ impl AppsPage {
             hbox.append(&lbl);
             item.set_child(Some(&hbox));
         });
-        attach_row_updater(&col_name_factory, |item, row| {
+        attach_row_updater(&col_name_factory, |item, row: &ProcessRowObject| {
             let Some(hbox) = item.child().and_downcast::<Box>() else {
                 return;
             };
@@ -332,15 +284,17 @@ impl AppsPage {
                 return;
             };
 
-            let icon = if row.is_app() {
-                "application-x-executable"
-            } else {
-                "system-run-symbolic"
-            };
-            if img.icon_name().as_deref() != Some(icon) {
-                img.set_icon_name(Some(icon));
-            }
-            set_label_if_changed(&lbl, &row.name());
+            row.with_info(|info| {
+                let icon = if info.is_app {
+                    "application-x-executable"
+                } else {
+                    "system-run-symbolic"
+                };
+                if img.icon_name().as_deref() != Some(icon) {
+                    img.set_icon_name(Some(icon));
+                }
+                set_label_if_changed(&lbl, &info.name);
+            });
         });
         let col_name = ColumnViewColumn::new(Some("Nome"), Some(col_name_factory));
         col_name.set_expand(true);
@@ -358,7 +312,7 @@ impl AppsPage {
             lbl.add_css_class("numeric");
             item.set_child(Some(&lbl));
         });
-        attach_row_updater(&col_pid_factory, |item, row| {
+        attach_row_updater(&col_pid_factory, |item, row: &ProcessRowObject| {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
@@ -379,7 +333,7 @@ impl AppsPage {
             lbl.add_css_class("numeric");
             item.set_child(Some(&lbl));
         });
-        attach_row_updater(&col_cpu_factory, |item, row| {
+        attach_row_updater(&col_cpu_factory, |item, row: &ProcessRowObject| {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
@@ -405,7 +359,7 @@ impl AppsPage {
             lbl.add_css_class("numeric");
             item.set_child(Some(&lbl));
         });
-        attach_row_updater(&col_mem_factory, |item, row| {
+        attach_row_updater(&col_mem_factory, |item, row: &ProcessRowObject| {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
@@ -426,7 +380,7 @@ impl AppsPage {
             lbl.add_css_class("numeric");
             item.set_child(Some(&lbl));
         });
-        attach_row_updater(&col_disk_factory, |item, row| {
+        attach_row_updater(&col_disk_factory, |item, row: &ProcessRowObject| {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
@@ -447,11 +401,13 @@ impl AppsPage {
             lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             item.set_child(Some(&lbl));
         });
-        attach_row_updater(&col_user_factory, |item, row| {
+        attach_row_updater(&col_user_factory, |item, row: &ProcessRowObject| {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
-            set_label_if_changed(&lbl, &row.user());
+            row.with_info(|info| {
+                set_label_if_changed(&lbl, &info.user);
+            });
         });
         let col_user = ColumnViewColumn::new(Some("Usuário"), Some(col_user_factory));
         col_user.set_fixed_width(100);
@@ -554,9 +510,6 @@ impl AppsPage {
             selection_model,
             scrolled,
             selected_proc,
-            btn_terminate,
-            btn_kill,
-            btn_details,
         }
     }
 
@@ -598,7 +551,7 @@ impl AppsPage {
             if let Some(obj) = self.list_store.item(i) {
                 if let Ok(row) = obj.downcast::<ProcessRowObject>() {
                     if let Some(info) = incoming.remove(&row.pid()) {
-                        let (s_chg, f_chg) = row.update(info.clone());
+                        let (s_chg, f_chg) = row.update(info);
                         any_sort_changed |= s_chg;
                         any_filter_changed |= f_chg;
                     } else {

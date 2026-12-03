@@ -108,7 +108,6 @@ impl Sampler {
                     let gpus = gpu_collector.collect();
 
                     let snapshot = SystemSnapshot {
-                        timestamp: Instant::now(),
                         cpu,
                         memory,
                         disks,
