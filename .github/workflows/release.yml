@@ -86,8 +86,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG_NAME="${{ github.event.inputs.tag || github.ref_name }}"
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" release-assets/* --clobber
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG_NAME" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber -R "$REPO"
           else
-            gh release create "$TAG_NAME" release-assets/* --title "rtop $TAG_NAME" --generate-notes
+            gh release create "$TAG_NAME" release-assets/* --title "rtop $TAG_NAME" --generate-notes -R "$REPO"
           fi
